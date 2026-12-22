@@ -1,6 +1,7 @@
 """Conservative, long-only simulation on 5-minute OHLC; no order execution."""
 import pandas as pd
 from breakout_engine import pattern_at,NY,IL
+from market_data import evaluate_news
 
 MODES=('לפני פריצה','אישור פריצה','בדיקה חוזרת')
 BAR=pd.Timedelta(minutes=5)
@@ -61,15 +62,26 @@ def outcome(d,entry,target,stop,hold,cost):
     if expected<entry+pd.Timedelta(minutes=hold):return None
     return buy,float(path.Close.iloc[-1])-half,path.index[-1]+BAR,'תום זמן',False
 
-def simulate(d,sigs,mode,delay,target,stop,hold,cost,gap,minscore,score_key,news=None):
+def simulate(d,sigs,mode,delay,target,stop,hold,cost,gap,minscore,score_key,news=None,news_cache=None):
     rows=[];blocked=None
     for t,r in sigs:
         if (r.get(score_key) or 0)<minscore:continue
         available=t+pd.Timedelta(minutes=delay)
         if blocked is not None and available<blocked:continue
         ts,until=order(d,(t,r),delay,mode,gap)
-        news_status='לא נבדק' if news is None else ('חיובית אפשרית' if any(n['label']=='חיובית אפשרית' and n['available']<=available and available-n['available']<=pd.Timedelta(hours=24) for n in news) else 'אין ידיעה חיובית בכיסוי')
-        base={'איתות ISO':t.isoformat(),'החלטה ISO':available.isoformat(),'שיטת כניסה':mode,'עיכוב דקות':delay,'יעד בסנט':round(target*100),'ציון':r['ציון'],'ציון מורחב':r.get('ציון מורחב'),'התנגדות $':r['התנגדות $'],'מחיר באיתות $':r['מחיר אחרון $'],'חדשות בהחלטה':news_status}
+        nk=(t,delay)
+        if news_cache is not None and nk in news_cache:
+            news_status,news_points,news_coverage,news_title=news_cache[nk]
+        else:
+            news_status='לא נבדק' if news is None else 'אין ידיעה חיובית בכיסוי'
+            news_points=news_coverage=news_title=None
+            if news is not None:
+                article,scored,_=evaluate_news(news,available,d,t,5,True,24)
+                if article is not None:
+                    news_status='חיובית אפשרית'
+                    news_points=scored['ציון חדשות'];news_coverage=scored['כיסוי ניקוד חדשות'];news_title=article['title']
+            if news_cache is not None:news_cache[nk]=(news_status,news_points,news_coverage,news_title)
+        base={'איתות ISO':t.isoformat(),'החלטה ISO':available.isoformat(),'שיטת כניסה':mode,'עיכוב דקות':delay,'יעד בסנט':round(target*100),'ציון':r['ציון'],'ציון מורחב':r.get('ציון מורחב'),'התנגדות $':r['התנגדות $'],'מחיר באיתות $':r['מחיר אחרון $'],'חדשות בהחלטה':news_status,'ציון חדשות':news_points,'כיסוי ניקוד חדשות':news_coverage,'כותרת חדשות':news_title}
         if ts is None:
             blocked=until
             rows.append(dict(base,**{'תוצאה':'לא נכנס','רווח בסנט':None}))
