@@ -412,24 +412,218 @@ def ranked(rows):
     return pd.DataFrame(rows).sort_values('ציון',ascending=False,kind='stable')
 def colored(df):
     return df.style.map(lambda x: {'ירוק':'color:#16803a','כתום':'color:#b56b00','אפור':'color:#777'}.get(x,''),subset=['מצב'])
+# Watchlist, not entry signals. Resistance uses only today's regular session.
+PRE_MODE='לפני פריצה — רשימת מעקב'
+PRE_MAX_AGE=30
+NY=ZoneInfo('America/New_York')
+IL=ZoneInfo('Asia/Jerusalem')
+
+def resistance_cluster(d,max_gap):
+    """Find two separated, rejected highs near a common price, using closed bars."""
+    high=d.High.to_numpy(dtype=float)
+    low=d.Low.to_numpy(dtype=float)
+    close=d.Close.to_numpy(dtype=float)
+    p=close[-1]
+    # Ignore old intraday peaks beyond the most recent two hours.
+    start=max(1,len(d)-24)
+    tol=min(.03,max(.01,p*.0015))
+    peaks=[]
+    for i in range(start,len(d)-1):
+        end=min(i+3,len(d))
+        if high[i]>=high[i-1] and high[i]>=high[i+1] and high[i]-min(low[i+1:end])>=tol:
+            peaks.append(i)
+    choices=[]
+    for i in peaks:
+        level=high[i]
+        # At least two distinct touches, not a plateau of consecutive candles.
+        ids=[j for j in peaks if abs(high[j]-level)<=tol]
+        touches=[]
+        for j in ids:
+            if not touches or j-touches[-1]>=3:
+                touches.append(j)
+        if len(touches)<2:continue
+        level=max(high[j] for j in ids)
+        gap=level-p
+        if gap<=1e-8 or gap>max_gap+1e-8:continue
+        # A meaningful move above the cluster after the first touch invalidates it.
+        if max(close[touches[0]+1:])>level+tol or high[-1]>level+tol:continue
+        choices.append((gap,-len(touches),level,len(touches),touches[-1]))
+    return min(choices) if choices else None
+
+def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score):
+    if raw.empty:return [],'אין נתוני נרות'
+    # Session-specific data, previous sessions serve only as indicator warm-up.
+    raw=raw.sort_index()
+    raw=raw[~raw.index.duplicated(keep='last')]
+    if raw.index.tz is None:return [],'חסר אזור זמן בנרות'
+    raw=raw.tz_convert(NY).between_time('09:30','15:55')
+    raw=raw[(raw.index < pd.Timestamp(now).floor('5min')) &
+            (raw.index.date<=now.date())]
+    raw=raw.dropna(subset=['Open','High','Low','Close','Volume'])
+    d=raw[raw.index.date==now.date()]
+    if d.empty:return [],'אין נרות סגורים מהיום'
+    last_end=d.index[-1]+pd.Timedelta(minutes=5)
+    age=(pd.Timestamp(now)-last_end).total_seconds()/60
+    if not 0<=age<=PRE_MAX_AGE:return [],'נתוני הנרות ישנים מדי (מעל 30 דקות)'
+    if len(d)<6:return [],'טרם הצטברו 6 נרות סגורים מהיום'
+    p=float(d.Close.iloc[-1])
+    if not lo<=p<=hi or not math.isfinite(marketcap) or marketcap<capmin:return [],None
+    match=resistance_cluster(d,max_gap)
+    if match is None:return [],None
+    gap,_,level,touches,_=match
+    if len(raw)<23:return [],'אין די נרות לחישוב EMA20 ו-RSI'
+    den=float(d.Volume.sum())
+    if den<=0:return [],'אין נפח תקין'
+    vw=float((d.Volume*(d.High+d.Low+d.Close)/3).sum()/den)
+    ema=raw.Close.ewm(span=20,adjust=False,min_periods=20).mean()
+    delta=raw.Close.diff()
+    gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1]
+    loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1]
+    rsi=50.0 if gain==0 and loss==0 else (100.0 if loss==0 else 100-100/(1+gain/loss))
+    # Recent 15 min volume compared with preceding 15–30 min, not daily RVOL.
+    recent=d.Volume.iloc[-3:].mean()
+    prior=d.Volume.iloc[-9:-3].mean()
+    vr=float(recent/prior) if prior>0 else float('nan')
+    if not all(math.isfinite(x) for x in (vw,rsi,vr,float(ema.iloc[-1]),float(ema.iloc[-4]))) or vw<=0:
+        return [],'חסרים נתונים לחישוב התנאים'
+    range_recent=float(d.High.iloc[-3:].max()-d.Low.iloc[-3:].min())
+    range_previous=float(d.High.iloc[-6:-3].max()-d.Low.iloc[-6:-3].min())
+    checks=[
+        ('מחיר מעל VWAP',p>vw),
+        ('שפלים עולים',d.Low.iloc[-3:].min()>d.Low.iloc[-6:-3].min()),
+        ('EMA20 עולה והמחיר מעליו',ema.iloc[-1]>ema.iloc[-4] and p>ema.iloc[-1]),
+        ('RSI בין 50 ל-75',50<=rsi<=75),
+        ('נפח מתחזק (פי 1.10 לפחות)',vr>=1.10),
+        ('טווח מתכנס',range_recent<=.12+1e-8 and range_recent<=range_previous+1e-8),
+    ]
+    count=sum(bool(ok) for _,ok in checks)
+    # Above VWAP is mandatory; partial matches below the technical threshold are omitted.
+    if not checks[0][1] or count<min_score:return [],None
+    row={'Symbol':'','ציון':round(100*count/len(checks)),'תנאים':f'{count}/6',
+         'מחיר אחרון $':round(p,2),'התנגדות $':round(level,2),'מרחק בסנט':round(gap*100,1),
+         'נגיעות':touches,'VWAP $':round(vw,2),'EMA20 $':round(float(ema.iloc[-1]),2),
+         'RSI':round(float(rsi),1),'נפח יחסי':round(vr,2),'שינוי מהפתיחה %':round(ret(d)*100,2),
+         'יעד חשבונאי $':round(p+target,2),'שווי מיליון $':round(marketcap/1e6),
+         'זמן נתון בישראל':last_end.tz_convert(IL).strftime('%d/%m %H:%M'),
+         'זמן נתון ISO':last_end.isoformat(),'גיל בדקות':round(age,1),
+         'תנאים מפורטים':' | '.join(('✓ ' if ok else '✗ ')+label for label,ok in checks)}
+    return [row],None
+
+def scan_prebreakout(t,lo,hi,capmin,target,marketcap,max_gap,min_score):
+    try:
+        # Only one request per symbol: 5 days warm the 20-bar EMA / 14-bar RSI.
+        d=frame(t,'5d','5m')
+        rows,err=evaluate_prebreakout(d,datetime.now(NY),lo,hi,marketcap,capmin,target,max_gap,min_score)
+        for row in rows:row['Symbol']=t
+        return rows,err
+    except Exception as ex:return [],str(ex)[:180]
+
+PRE_COLS=['Symbol','מחיר אחרון $','התנגדות $','מרחק בסנט','תנאים','נגיעות',
+          'גיל בדקות','זמן נתון בישראל','RSI','נפח יחסי','VWAP $','EMA20 $']
+
+def watch_rank(rows,now=None):
+    if not rows:return pd.DataFrame()
+    now=pd.Timestamp(now or datetime.now(NY))
+    df=pd.DataFrame(rows)
+    df['גיל בדקות']=((now-pd.to_datetime(df['זמן נתון ISO'],utc=True)).dt.total_seconds()/60).round(1)
+    df=df[(df['גיל בדקות']>=0)&(df['גיל בדקות']<=PRE_MAX_AGE)]
+    return df.sort_values(['ציון','מרחק בסנט','נגיעות','גיל בדקות'],ascending=[False,True,False,True],kind='stable')
+
+def watch_table(df):
+    return df[PRE_COLS].style.format({'מחיר אחרון $':'{:.2f}','התנגדות $':'{:.2f}','מרחק בסנט':'{:.1f}','גיל בדקות':'{:.1f}','RSI':'{:.1f}','נפח יחסי':'{:.2f}','VWAP $':'{:.2f}','EMA20 $':'{:.2f}'})
+
+def prebreakout_panel(now,veto,updating):
+    st.subheader('מניות שמתקרבות להתנגדות')
+    st.info('רשימת מעקב בלבד, לפי נרות של 5 דקות שעשויים להיות מעוכבים ב-15 דקות או יותר. לפני פעולה יש לאמת בבנק הפועלים שהמחיר עדיין קרוב להתנגדות, ולא כבר פרץ או נחלש.')
+    session_open=now.weekday()<5 and 600<=now.hour*60+now.minute<960
+    if not session_open:
+        st.caption('הסריקה זמינה בימי חול מ-10:00 עד 16:00 בניו יורק. חגים וקיצור מסחר אינם מזוהים אוטומטית.')
+    key=(lo,hi,cap,target,pre_gap,pre_min,tuple(sorted(veto)))
+    run=st.button('סרוק מועמדות לפני פריצה',type='primary',use_container_width=True,disabled=not session_open)
+    if session_open and (run or (auto and not updating)):
+        st.session_state.pop('pre_result',None)
+        if lo>hi:st.warning('בדוק את טווח המחירים');return
+        try:
+            with st.spinner('מסנן מחיר ושווי שוק...'):
+                caps,src=get_candidates(lo,hi,cap*1e6,saved)
+        except Exception as ex:st.error(str(ex));return
+        download_universe(caps,lo,hi,'pre_universe_download')
+        available=len(caps)
+        caps,audit=financial_summary(caps,load_financial(),veto)
+        ts=list(caps)
+        st.write(f'מקור: {src} | {available} עברו מחיר ושווי שוק | {len(ts)} עברו בדיקה פיננסית | {sum(x["מצב"]=="חסר/ישן" for x in audit)} חסרים/ישנים')
+        if not ts:st.warning('אין מניות עם בדיקה פיננסית תקפה. יש לעדכן נתונים פיננסיים.');return
+        rows=[];errors=[];done=0;halted=False
+        progress=st.progress(0);status=st.empty();live=st.empty()
+        live.caption('ממתין למועמדת הראשונה...')
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for start in range(0,len(ts),20):
+                batch=ts[start:start+20]
+                futures={pool.submit(scan_prebreakout,t,lo,hi,cap*1e6,target,caps[t],pre_gap/100,pre_min):t for t in batch}
+                for future in as_completed(futures):
+                    t=futures[future]; found,err=future.result();rows.extend(found)
+                    if err:errors.append((t,err))
+                    done+=1;progress.progress(done/len(ts))
+                    status.write(f'נבדקו {done}/{len(ts)} | מועמדות: {len(rows)} | חסרים/שגיאות: {len(errors)}')
+                    if found or (rows and done%10==0):
+                        visible=watch_rank(rows)
+                        if not visible.empty:
+                            live.dataframe(watch_table(visible.head(6)),hide_index=True,use_container_width=True)
+                        else:live.info('אין מועמדות עם נתון שגילו עד 30 דקות.')
+                # Avoid repeatedly hammering a provider that explicitly refuses requests.
+                denied=sum(any(x in err.lower() for x in ('401','403','429','rate limit','too many requests','forbidden')) for _,err in errors)
+                if denied>=8:
+                    halted=True;st.warning('הסריקה הופסקה בעקבות חסימת ספק הנתונים. מוצגות תוצאות חלקיות.');break
+        live.empty()
+        st.session_state['pre_result']=(key,rows,errors,done,len(ts),halted,datetime.now(IL).strftime('%d/%m %H:%M'))
+    result=st.session_state.get('pre_result')
+    if result is None or result[0]!=key:return
+    _,rows,errors,done,total,halted,stamp=result
+    finance=load_financial()
+    rows=[r for r in rows if financial_gate(r['Symbol'],finance,veto)[0]=='pass']
+    df=watch_rank(rows)
+    st.write(f'סריקה {stamp} | נבדקו {done}/{total} | שגיאות/חסרים {len(errors)}'+(' | חלקית' if halted else ''))
+    if df.empty:
+        st.info('אין כרגע מועמדות שעומדות בכל ספי הסינון ונשארו בתוקף. ייתכן שנתוני המקור התיישנו או שאין מספיק נרות.')
+    else:
+        st.subheader('6 המועמדות המובילות')
+        top=df.head(6)
+        st.dataframe(watch_table(top),hide_index=True,use_container_width=True)
+        st.caption('העתק את הסימולים ופתח בבנק הפועלים. השמות מסודרים לפי מספר התנאים, מרחק מההתנגדות, מספר נגיעות וגיל הנתון.')
+        st.code(' '.join(top.Symbol),language=None)
+        selected=st.selectbox('פירוט מועמדת לצילום מהבנק',top.Symbol.tolist(),key='pre_pick')
+        row=top[top.Symbol==selected].iloc[0]
+        st.write(f'{selected} | התנגדות משוערת: ${row["התנגדות $"]:.2f} | מחיר נתון אחרון: ${row["מחיר אחרון $"]:.2f} | נתון מלפני {row["גיל בדקות"]:.1f} דקות')
+        st.write(row['תנאים מפורטים'])
+        st.caption('בצילום מהבנק רצוי לכלול שעה, סימול, גרף, מחיר עדכני, נפח, ביקוש והיצע. אין צורך לחשוף יתרות או פרטי חשבון.')
+        with st.expander(f'כל {len(df)} המועמדות עם נתון בתוקף'):
+            st.dataframe(df.drop(columns=['זמן נתון ISO']),hide_index=True,use_container_width=True)
+        st.download_button('ייצוא מועמדות CSV',df.drop(columns=['זמן נתון ISO']).to_csv(index=False).encode('utf-8-sig'),'prebreakout.csv',key='pre_export')
+    if errors:
+        with st.expander('נתונים חסרים ושגיאות'):
+            st.dataframe(pd.DataFrame(errors,columns=['Symbol','סיבה']),hide_index=True,use_container_width=True)
+    st.caption('ציון הוא שיעור התנאים הטכניים שהתקיימו, לא הסתברות לפריצה או רווח. היעד הוא חישוב מחיר נתון + יעד שהוגדר, לא תחזית.')
+
 with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     lo=st.number_input('מחיר מינימלי',value=3.0,min_value=.01)
     hi=st.number_input('מחיר מרבי',value=20.0,min_value=.01)
     cap=st.number_input('שווי שוק מינימלי במיליוני דולר',value=500)
     target=st.number_input('יעד בדולרים למניה',value=.20,min_value=.01)
-    mode=st.radio('מצב סריקה',['חכמה לפי השעה','כל האסטרטגיות','בחירה ידנית'])
+    mode=st.radio('מצב סריקה',[PRE_MODE,'חכמה לפי השעה','כל האסטרטגיות','בחירה ידנית'])
+    pre_gap=st.number_input('לפני פריצה: מרחק מרבי מהתנגדות בסנטים',min_value=1,max_value=50,value=10,disabled=mode!=PRE_MODE)
+    pre_min=st.slider('לפני פריצה: מינימום תנאים טכניים מתוך 6',min_value=3,max_value=6,value=4,disabled=mode!=PRE_MODE)
     manual=st.multiselect('אסטרטגיות לבחירה ידנית',NAMES,default=NAMES,disabled=mode!='בחירה ידנית')
     news=st.text_area('סימולים עם הודעה חיובית שאימתת היום','')
     veto_text=st.text_area('פסילה ידנית: סימולים עם הודעה שלילית שאימתת','')
     force_fin=st.checkbox('רענון דוחות מלא (גם אם טרם עבר שבוע)',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 10 | סינון פיננסי מחייב | סריקה 5 דקות ובדיקה ממוקדת בדקה | ציון = שיעור תנאים שהתקיימו, לא הסתברות לרווח. שינוי מחושב מהפתיחה, נפח יחסי מול נרות קודמים.')
+st.caption('גרסה 11 | איתור לפני פריצה | סינון פיננסי מחייב | סריקה 5 דקות ובדיקה ממוקדת בדקה | ציון = שיעור תנאים שהתקיימו, לא הסתברות לרווח. שינוי מחושב מהפתיחה, נפח יחסי מול נרות קודמים.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
     now=datetime.now(ZoneInfo('America/New_York'))
-    chosen=smart_choices(now) if mode=='חכמה לפי השעה' else (NAMES if mode=='כל האסטרטגיות' else manual)
+    chosen=[PRE_MODE] if mode==PRE_MODE else (smart_choices(now) if mode=='חכמה לפי השעה' else (NAMES if mode=='כל האסטרטגיות' else manual))
     st.caption('מצב: '+mode+' | ניו יורק: '+now.strftime('%H:%M')+' | ישראל: '+now.astimezone(ZoneInfo('Asia/Jerusalem')).strftime('%H:%M'))
     st.write('אסטרטגיות פעילות: '+(' · '.join(chosen) if chosen else 'אין בחלון הזמן הנוכחי'))
     if mode=='חכמה לפי השעה' and not chosen:
@@ -471,6 +665,9 @@ def panel():
                 if d.empty:raise ValueError('אין נרות')
                 st.info(f'Yahoo AAL {interval}: {len(d)} נרות; אחרון {d.index[-1]}')
             except Exception as ex:st.error(f'Yahoo {interval}: {ex}')
+    if mode==PRE_MODE:
+        prebreakout_panel(now,veto,updating)
+        return
     if st.button('סרוק את כל המניות',type='primary',use_container_width=True,disabled=not chosen) or (auto and bool(chosen) and not updating):
         if lo>hi or not chosen:st.warning('בדוק את ההגדרות');return
         try:
@@ -545,3 +742,4 @@ def panel():
     st.caption('ירוק: כל התנאים | כתום: לפחות 75% | אפור: התאמה חלקית. מניות ללא תנאים מתאימים אינן מוצגות. אסטרטגיות ללא מספיק נתונים אינן מדורגות.')
     st.caption('היעד הקבוע אינו תחזית. רמת הביטול היא רמה טכנית משוערת, לא הוראת סטופ. נר אחרון עשוי להיות חלקי. אין אימות זמינות בבנק הפועלים.')
 panel()
+
