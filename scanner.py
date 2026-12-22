@@ -651,6 +651,8 @@ def prebreakout_panel(now,veto,updating):
         st.caption(f'ציון מורחב {row["ציון"]}/100 | כיסוי משקלים {row["כיסוי מורחב"]}/100 | ציון ארבעת המדדים הקודם {row["ציון בסיסי"]}/100')
         if pd.notna(row.get('התנגדות הבאה $')):st.caption(f'התנגדות נוספת שנצפתה היום: {row["התנגדות הבאה $"]:.2f}$ | מרווח בין הרמות: {row["מרווח עד התנגדות הבאה בסנט"]:.1f} סנט')
         draw_prebreakout_chart(charts.get(selected),row)
+        from news_lab import render_symbol_news
+        render_symbol_news(selected,charts.get(selected),row['זמן נתון ISO'],int(row['נר בדקות']))
         if pd.notna(row.get(QUOTE_COL)):
             st.write(f'Alpaca: BID {row["Alpaca BID $"]:.4f} | ASK {row["Alpaca ASK $"]:.4f} | ספראד {row[QUOTE_COL]:.2f} סנט | {row["זמן ספראד בישראל"]} | {row["מקור ספראד"]} | גיל {row[QUOTE_AGE_COL]:.2f} דק׳')
         else:st.caption('אין ספראד תקין מ-Alpaca עבור המניה. אין השפעה על הציון.')
@@ -690,7 +692,7 @@ with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     force_fin=st.checkbox('רענון דוחות מלא (גם אם טרם עבר שבוע)',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 15 | שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | סינון פיננסי מחייב | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
+st.caption('גרסה 16 | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | סינון פיננסי מחייב | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
