@@ -1,21 +1,21 @@
 """Read-only data adapters. Never place orders."""
 import os,re
+from alpaca_config import credentials
 import pandas as pd
 from zoneinfo import ZoneInfo
 NY=ZoneInfo('America/New_York')
 IL=ZoneInfo('Asia/Jerusalem')
 
 def creds():
-    key=next((os.getenv(k) for k in ('APCA_API_KEY_ID','ALPACA_API_KEY_ID','ALPACA_KEY_ID','ALPACA_API_KEY','APCA-API-KEY-ID') if os.getenv(k)),None)
-    sec=next((os.getenv(k) for k in ('APCA_API_SECRET_KEY','ALPACA_API_SECRET_KEY','ALPACA_SECRET_KEY','ALPACA_API_SECRET','APCA-API-SECRET-KEY') if os.getenv(k)),None)
-    return {'APCA-API-KEY-ID':key,'APCA-API-SECRET-KEY':sec} if key and sec else None
+    pair=credentials()
+    return {'APCA-API-KEY-ID':pair[0],'APCA-API-SECRET-KEY':pair[1]} if pair else None
 
 def utc(t):return pd.Timestamp(t).tz_convert('UTC').isoformat()
 
 def get_pages(path,params,key,pages=15):
     import requests
     h=creds()
-    if not h:raise RuntimeError('חסרים מפתחות Alpaca בשרת')
+    if not h:raise RuntimeError('חסרים מפתחות Alpaca בקובץ .env או במשתני הסביבה')
     out=[]
     for _ in range(pages):
         r=requests.get('https://data.alpaca.markets'+path,params=params,headers=h,timeout=15)
