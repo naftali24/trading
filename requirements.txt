@@ -1,5 +1,8 @@
-streamlit>=1.37
-yfinance>=0.2.54
-pandas
-numpy
-requests
+streamlit>=1.37,<2
+yfinance>=0.2.54,<2
+pandas>=2.2,<3
+numpy>=1.26,<3
+requests>=2.31,<3
+altair>=5,<7
+tzdata>=2024.1
+python-dotenv>=1.0,<2
