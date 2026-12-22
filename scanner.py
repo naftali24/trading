@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import io, requests, re, time
+from alpaca_config import credentials, read_credentials
 st.set_page_config(page_title='מעבדת אסטרטגיות',layout='wide',initial_sidebar_state='collapsed')
 st.markdown('<style> [data-testid="stMainBlockContainer"] {direction:rtl; padding-top:2rem} [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {display:none} @media(max-width:640px){[data-testid="stMainBlockContainer"]{padding:1rem .75rem} h1{font-size:1.6rem!important}} h1,h2,h3,p {text-align:right} [data-testid="stDataFrame"] {direction:ltr} </style>',unsafe_allow_html=True)
 st.title('מעבדת אסטרטגיות למסחר — נפתלי')
@@ -227,18 +228,39 @@ def finite(value):
 def dated_table(table):
     if table is None or table.empty:return pd.DataFrame()
     table=table.copy()
-    table.columns=pd.to_datetime(table.columns,errors='coerce')
+    table.columns=pd.to_datetime(table.columns,errors='coerce',utc=True).tz_convert(None)
     table=table.loc[:,table.columns.notna()]
-    return table.loc[:,~table.columns.duplicated()].sort_index(axis=1,ascending=False)
+    return table.loc[:,~table.columns.duplicated()].dropna(axis=1,how='all').sort_index(axis=1,ascending=False)
 
 def metric(table,names,periods=1):
     # Never fill missing latest periods with older figures or zero.
     if table.empty or table.shape[1]<periods:return None
+    normalize=lambda name:re.sub(r'[^a-z0-9]','',str(name).lower())
     for name in names:
-        if name in table.index:
-            values=[finite(v) for v in table.loc[name].iloc[:periods]]
+        for i,label in enumerate(table.index):
+            if normalize(label)!=normalize(name):continue
+            values=[finite(v) for v in table.iloc[i,:periods]]
             if all(v is not None for v in values):return values
     return None
+
+def ebitda_from_quarters(income,cashflow):
+    """Use EBITDA as supplied, or reconstruct missing quarters from matched EBIT and D&A."""
+    if not quarter_dates_ok(income,4):return None,None
+    values=[];methods=[]
+    for date in income.columns[:4]:
+        q=income.loc[:,[date]]
+        v=metric(q,['EBITDA'])
+        if v is not None:
+            values.append(v[0]);methods.append('EBITDA');continue
+        ebit=metric(q,['EBIT'])
+        da=metric(q,['ReconciledDepreciation','DepreciationAndAmortization'])
+        if da is None and date in cashflow.columns:
+            da=metric(cashflow.loc[:,[date]],['DepreciationAndAmortization'])
+        if ebit is None or da is None or da[0]<0:return None,None
+        v=finite(ebit[0]+da[0])
+        if v is None:return None,None
+        values.append(v);methods.append('חישוב EBIT + פחת והפחתות')
+    return finite(sum(values)), 'דוחות רבעוניים: '+', '.join(methods)
 
 def evaluate_financial(m):
     reasons=[]; missing=[]
@@ -277,41 +299,81 @@ def quarter_dates_ok(tab,count):
     age=(pd.Timestamp.now(tz='UTC').tz_localize(None)-dates[0]).days
     return -1<=age<=180 and all(65<=(dates[i]-dates[i+1]).days<=120 for i in range(count-1))
 
-def financial_fetch(symbol):
-    m={}
+def financial_fetch(symbol,diagnostic=False):
+    m={};details=[];rate_limited=False
     try:
         ticker=yf.Ticker(symbol)
-        balance=dated_table(ticker.quarterly_balance_sheet)
+        def fetch_table(attr,label,check):
+            nonlocal rate_limited
+            result={'דוח':label,'שורות מקור':0,'תקופות מקור':0,'תקופות עם נתונים':0,'תאריכים':'—','מצב':'','שגיאה':''}
+            try:
+                if rate_limited:
+                    result['מצב']='לא נשלחה בקשה לאחר הגבלה'
+                    return pd.DataFrame()
+                raw=getattr(ticker,attr)
+                if isinstance(raw,pd.DataFrame):
+                    result['שורות מקור'],result['תקופות מקור']=raw.shape
+                tab=dated_table(raw)
+                result['תקופות עם נתונים']=tab.shape[1]
+                result['תאריכים']=', '.join(str(d.date()) for d in tab.columns)
+                result['מצב']='תקופות תקפות' if check(tab) else ('מקור החזיר טבלה ריקה/ללא ערכים' if tab.empty else 'תקופות חסרות, לא רצופות או ישנות')
+                return tab
+            except Exception as ex:
+                err=str(ex)[:250]
+                rate_limited=any(k in err.lower() for k in ('429','too many requests','rate limit','403','forbidden','401','unauthorized'))
+                result.update({'מצב':'שגיאת מקור','שגיאה':err})
+                return pd.DataFrame()
+            finally:details.append(result)
+        def annual_ok(tab):
+            return tab.shape[1]>=2 and 300<=(tab.columns[0]-tab.columns[1]).days<=430 and 0<=(pd.Timestamp.now(tz='UTC').tz_localize(None)-tab.columns[0]).days<=550
+        balance=fetch_table('quarterly_balance_sheet','מאזן רבעוני',lambda tab:quarter_dates_ok(tab,1))
         if quarter_dates_ok(balance,1):
             for key,aliases in [('equity',['StockholdersEquity','CommonStockEquity']),('debt',['TotalDebt']),('cash',['CashCashEquivalentsAndShortTermInvestments','CashAndCashEquivalents'])]:
                 value=metric(balance,aliases)
                 m[key]=value[0] if value else None
             m['balance_date']=str(balance.columns[0].date())
-        # Early hard veto saves requests for companies with non-positive equity.
-        if m.get('equity') is not None and m['equity']<=0:
-            return dict(ts=time.time(),status='fail',reasons=['הון עצמי אינו חיובי'],metrics=m)
-        income=dated_table(ticker.quarterly_income_stmt)
+        if not diagnostic and m.get('equity') is not None and m['equity']<=0:
+            return dict(ts=time.time(),status='fail',reasons=['הון עצמי אינו חיובי'],metrics=m,details=details)
+        income=fetch_table('quarterly_income_stmt','רווח והפסד רבעוני',lambda tab:quarter_dates_ok(tab,4))
         if quarter_dates_ok(income,4):
             for key,aliases in [('revenue',['TotalRevenue']),('net_income',['NetIncome','NetIncomeCommonStockholders']),('ebitda',['EBITDA'])]:
                 value=metric(income,aliases,4)
                 m[key]=sum(value) if value else None
             m['income_date']=str(income.columns[0].date())
-        cashflow=dated_table(ticker.quarterly_cashflow)
+        cashflow=fetch_table('quarterly_cashflow','תזרים מזומנים רבעוני',lambda tab:quarter_dates_ok(tab,4))
         if quarter_dates_ok(cashflow,4):
             m['fcf']=metric(cashflow,['FreeCashFlow'],4)
             if m['fcf'] is None:
                 ops=metric(cashflow,['OperatingCashFlow'],4)
                 capex=metric(cashflow,['CapitalExpenditure'],4)
                 if ops is not None and capex is not None:m['fcf']=[a-abs(b) for a,b in zip(ops,capex)]
-        annual=dated_table(ticker.income_stmt)
-        if annual.shape[1]>=2 and 300<=(annual.columns[0]-annual.columns[1]).days<=430 and 0<=(pd.Timestamp.now(tz='UTC').tz_localize(None)-annual.columns[0]).days<=550:
+        if quarter_dates_ok(income,4):
+            if m.get('ebitda') is not None:
+                m['ebitda_source']='סכום ארבעה רבעונים — EBITDA ממקור Yahoo'
+            elif not rate_limited:
+                ttm=fetch_table('ttm_income_stmt','רווח והפסד — 12 חודשים אחרונים',lambda tab:not tab.empty and tab.columns[0]==income.columns[0])
+                if not ttm.empty and ttm.columns[0]==income.columns[0]:
+                    direct=metric(ttm,['EBITDA'])
+                    if direct is not None:
+                        m['ebitda']=direct[0]
+                        m['ebitda_source']='EBITDA ל-12 חודשים ממקור Yahoo, לתאריך הרבעון האחרון'
+                if m.get('ebitda') is None:
+                    estimate,method=ebitda_from_quarters(income,cashflow)
+                    if estimate is not None:
+                        m['ebitda']=estimate
+                        m['ebitda_source']=method
+        annual=fetch_table('income_stmt','רווח והפסד שנתי',annual_ok)
+        if annual_ok(annual):
             for key,aliases in [('revenue_growth',['TotalRevenue']),('share_growth',['BasicAverageShares'])]:
                 value=metric(annual,aliases,2)
                 if value and value[1]>0:m[key]=value[0]/value[1]-1
         status,reasons=evaluate_financial(m)
-        return dict(ts=time.time(),status=status,reasons=reasons,metrics=m)
+        source_empty=all(d['תקופות עם נתונים']==0 for d in details)
+        if source_empty or rate_limited:
+            reasons=['מקור Yahoo החזיר שגיאה או לא סיפק נתוני דוחות; הסיבה המדויקת אינה בהכרח ידועה']+reasons
+        return dict(ts=time.time(),status=status,reasons=reasons,metrics=m,details=details,source_failure=source_empty or rate_limited,rate_limited=rate_limited)
     except Exception as ex:
-        return dict(ts=time.time(),status='unknown',reasons=['שגיאת Yahoo: '+str(ex)[:150]],metrics=m)
+        return dict(ts=time.time(),status='unknown',reasons=['שגיאת Yahoo: '+str(ex)[:150]],metrics=m,details=details,source_failure=True,rate_limited=any(k in str(ex).lower() for k in ('429','rate limit','too many requests','403','401')))
 
 def load_financial():
     try:
@@ -366,28 +428,39 @@ def financial_update(caps,force=False,retry_unknown=False):
     def needs_update(s):
         f=data['financial'].get(s)
         if force:return True
-        if isinstance(f,dict) and f.get('status')=='unknown':return retry_unknown or not fresh(f,24*3600)
+        if isinstance(f,dict) and f.get('status')=='unknown':return retry_unknown or f.get('calc_version')!=20 or not fresh(f,24*3600)
         if isinstance(f,dict) and not retry_unknown and time.time()-f.get('last_failed_attempt',0)<24*3600:return False
         return not fresh(f,FIN_TTL)
     todo=[s for s in caps if needs_update(s)]
-    status=st.empty();bar=st.progress(0);done=0
-    status.write(f'עדכון דוחות: {len(todo)} חברות דורשות בדיקה; הסריקה הרגילה אינה מחכה לעדכון זה.')
+    status=st.empty();bar=st.progress(0);done=0;source_failures=0
+    status.write(f'עדכון דוחות: {len(todo)} חברות דורשות בדיקה.')
     try:
+        # A small initial batch detects a source outage without issuing thousands of requests.
         with ThreadPoolExecutor(max_workers=2) as pool:
-            for start in range(0,len(todo),12):
-                futures={pool.submit(financial_fetch,s):s for s in todo[start:start+12]}
+            for start in range(0,len(todo),4):
+                futures={pool.submit(financial_fetch,s):s for s in todo[start:start+4]}
+                batch_failures=0;limited=False
                 for fut in as_completed(futures):
                     s=futures[fut];result=fut.result()
+                    result['calc_version']=20
                     previous=data['financial'].get(s)
-                    if result.get('status')=='unknown' and isinstance(previous,dict) and previous.get('status') in ('pass','fail'):
-                        # Preserve last definitive result and its real original timestamp.
-                        # An unsuccessful refresh cannot erase a prior veto or renew a pass.
+                    if result.get('source_failure'):
+                        batch_failures+=1
+                        limited=limited or result.get('rate_limited',False)
+                    # Do not cache a failed source response as a new financial assessment.
+                    if result.get('status')=='unknown' and result.get('source_failure'):
+                        pass
+                    elif result.get('status')=='unknown' and isinstance(previous,dict) and previous.get('status') in ('pass','fail'):
                         previous.update({'last_failed_attempt':result.get('ts',time.time()),'last_refresh_error':' | '.join(result.get('reasons',[]))})
                     else:data['financial'][s]=result
                     done+=1
                     bar.progress(done/max(1,len(todo)))
-                    status.write(f'דוחות: {done}/{len(todo)} | {s}')
+                    status.write(f'דוחות: {done}/{len(todo)} | {s} | כשלים ברצף מקור: {source_failures+batch_failures}')
+                source_failures=source_failures+batch_failures if batch_failures==len(futures) else 0
                 save_financial(data)
+                if limited or source_failures>=4:
+                    status.warning(f'עדכון הופסק: מקור הדוחות לא סיפק נתונים או הגביל בקשות. נבדקו {done} מתוך {len(todo)}, נותרו {len(todo)-done}. הדוחות השמורים נשמרו. בצע בדיקת מניה בודדת לפני ניסיון חוזר.')
+                    return data
         # News separately cached for a day; retain previous flagged headlines on transient failures.
         candidates=[s for s in caps if fresh(data['financial'].get(s),FIN_TTL) and data['financial'][s]['status']=='pass']
         pending=[s for s in candidates if not fresh(data['news'].get(s),NEWS_TTL) or data['news'][s].get('status')=='unknown']
@@ -539,9 +612,7 @@ QUOTE_AGE_COL='גיל ספראד בדקות'
 QUOTE_DEFAULTS={QUOTE_COL:None,'Alpaca BID $':None,'Alpaca ASK $':None,'זמן ספראד בישראל':'—','זמן ספראד ISO':None,'מקור ספראד':'—','מצב ספראד':'טרם התקבל'}
 
 def alpaca_credentials():
-    key=next((os.environ.get(k) for k in ('APCA_API_KEY_ID','ALPACA_API_KEY_ID','ALPACA_KEY_ID','ALPACA_API_KEY','APCA-API-KEY-ID') if os.environ.get(k)),None)
-    secret=next((os.environ.get(k) for k in ('APCA_API_SECRET_KEY','ALPACA_API_SECRET_KEY','ALPACA_SECRET_KEY','ALPACA_API_SECRET','APCA-API-SECRET-KEY') if os.environ.get(k)),None)
-    return (key,secret) if key and secret else None
+    return credentials()
 
 def parse_alpaca_quote(quote,feed,now=None):
     result=dict(QUOTE_DEFAULTS)
@@ -563,7 +634,7 @@ def parse_alpaca_quote(quote,feed,now=None):
 
 def alpaca_quotes(symbols,feed):
     credentials=alpaca_credentials()
-    if not credentials:return {},'חסרים מפתחות Alpaca ב-Render'
+    if not credentials:return {},'חסרים מפתחות Alpaca בקובץ .env או במשתני הסביבה'
     if feed not in FEED_LABELS:return {},'מקור Alpaca לא תקין'
     key,secret=credentials
     out={}
@@ -625,7 +696,19 @@ def prebreakout_panel(now,veto,updating):
         st.info('אפשר להשתמש כעת במחולל החדשות במצב חדשות בלבד, או במעבדה ההיסטורית. בחר מחולל בראש הדף.')
     key=('v18',lo,hi,cap,target,pre_gap,pre_min,pre_vwap,alpaca_feed,tuple(sorted(veto)),interval_minutes,pre_allow_unknown)
     st.caption('ציון מורחב: '+', '.join(f'{k} {v}' for k,v in EXT_WEIGHTS.items())+'. אין פסילה לפי מדד בודד; אם חסר SPY, הציון מנורמל לפי המדדים הזמינים. נפח וספראד מוצגים בנפרד. מקור ספראד: '+FEED_LABELS[alpaca_feed]+'.')
-    if not alpaca_credentials():st.info('Alpaca אינו מוגדר בשרת. הסריקה הטכנית תעבוד, אך עמודת הספראד תישאר ריקה. יש להגדיר מפתחות API ב-Render בלבד.')
+    if not alpaca_credentials():
+        st.info('לא נמצאו שני מפתחות Alpaca. במחשב המקומי יש להניח את קובץ .env ליד START.bat; בשרת אפשר להגדיר משתני סביבה. הסריקה הטכנית תעבוד גם ללא ספראד.')
+    else:
+        _,credential_source=read_credentials()
+        st.success(f'Alpaca: נמצאו מפתחות חיבור ({credential_source}). יש לבדוק תקינות והרשאת מקור נתונים.')
+        if st.button('בדיקת חיבור Alpaca בלבד',key='quick_alpaca_v21',use_container_width=True):
+            q,err=alpaca_quotes(['AAL'],alpaca_feed)
+            if err:st.warning(err)
+            elif q.get('AAL',{}).get(QUOTE_COL) is not None:
+                quote=q['AAL']
+                st.success(f"Alpaca: התקבל ציטוט AAL | ספראד {quote[QUOTE_COL]:.2f} סנט | זמן הנתון בישראל: {quote['זמן ספראד בישראל']}")
+                st.caption('מחוץ לשעות המסחר או במקור מעוכב הציטוט עשוי להיות ישן.')
+            else:st.warning('החיבור לא החזיר ציטוט תקין ל-AAL. בדוק את מקור הנתונים שנבחר.')
     if pre_allow_unknown:st.warning('נכללות גם מניות ללא דוח פיננסי תקף; הן מסומנות כחסר/ישן. פסילות ידועות עדיין מוחרגות.')
     previous=st.session_state.get('pre_result')
     refresh=st.button('רענן ספראדים בלבד',use_container_width=True,disabled=not(previous and previous[0]==key and previous[1] and alpaca_credentials()))
@@ -762,7 +845,7 @@ with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     retry_unknown=st.checkbox('נסה שוב דוחות חסרים שנבדקו ב-24 השעות האחרונות',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 18 | סינון מניות בכורה וניירות שאינם רגילים | בדיקת חדשות גם לפני הפתיחה | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | פסילות פיננסיות ידועות מוחרגות; דוחות חסרים לפי בחירה | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
+st.caption('גרסה 21 | קריאה אוטומטית של מפתחות Alpaca מקובץ .env מקומי | השלמת EBITDA מדוח 12 חודשים או מסעיפים תקפים ברבעונים | סינון מניות בכורה וניירות שאינם רגילים | בדיקת חדשות גם לפני הפתיחה | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | פסילות פיננסיות ידועות מוחרגות; דוחות חסרים לפי בחירה | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
@@ -799,6 +882,39 @@ def panel():
             st.dataframe(pd.DataFrame(audit),hide_index=True,use_container_width=True)
     elif not finance['financial']:
         st.info('הפעלה ראשונה: לחץ על עדכון נתונים פיננסיים לפני סריקה.')
+    with st.expander('בדיקת דוחות למניה בודדת — אבחון מקור הנתונים'):
+        st.caption('בודק את דוחות Yahoo, גם מחוץ למסחר. אם EBITDA חסר, נבדק גם דוח 12 חודשים או חישוב מסעיפים תואמים. הבדיקה אינה משנה את הדוחות השמורים אלא אם בחרת לשמור.')
+        probe_symbol=st.text_input('סימול לבדיקה',value='HBAN',key='financial_probe_v20')
+        if st.button('בדוק דוחות למניה',key='probe_fin_v20',use_container_width=True):
+            probe=ordinary_symbol(probe_symbol)
+            if not probe:st.error('הזן סימול מניה תקין.')
+            else:
+                with st.spinner(f'בודק דוחות עבור {probe}...'):
+                    st.session_state['probe_result_v20']=(probe,financial_fetch(probe,diagnostic=True))
+        if 'probe_result_v20' in st.session_state:
+            probe,result=st.session_state['probe_result_v20']
+            st.write(f'תוצאת בדיקה: {probe} | '+{'pass':'עבר','fail':'נפסל לפי הכללים','unknown':'אין בדיקה פיננסית מלאה'}.get(result['status'],'לא ידוע'))
+            for reason in result.get('reasons',[]):st.write(reason)
+            if result.get('details'):st.dataframe(pd.DataFrame(result['details']),hide_index=True,use_container_width=True)
+            if result.get('source_failure'):st.warning('לא ניתן להסיק מהכשל שמצבה הפיננסי של החברה רע. ייתכנו הגבלת בקשות או נתונים חסרים במקור.')
+            if result.get('metrics'):
+                st.write('סעיפים שהתקבלו בדוחות')
+                if result['metrics'].get('ebitda_source'):st.info('מקור EBITDA: '+result['metrics']['ebitda_source'])
+                labels={'equity':'הון עצמי','revenue':'הכנסות ב-12 חודשים','net_income':'רווח נקי ב-12 חודשים','debt':'חוב כולל','cash':'מזומן והשקעות קצרות','ebitda':'EBITDA ב-12 חודשים','revenue_growth':'שינוי הכנסות שנתי','fcf':'תזרים חופשי רבעוני','share_growth':'שינוי במספר מניות'}
+                rows=[]
+                for k,label in labels.items():
+                    v=result['metrics'].get(k)
+                    display=('חסר' if v is None else (', '.join(f'{x:,.0f}' for x in v) if isinstance(v,list) else (f'{v:.1%}' if k.endswith('_growth') else f'{v:,.0f}')))
+                    rows.append({'סעיף':label,'ערך בדוח':display})
+                st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+            if result['status'] in ('pass','fail') and not result.get('source_failure'):
+                if st.button('שמור את תוצאת הבדיקה הפיננסית למניה',key='save_fin_probe_v20',use_container_width=True):
+                    data=load_financial()
+                    data['financial'][probe]={**result,'calc_version':20}
+                    save_financial(data)
+                    st.success(f'תוצאת {probe} נשמרה במטמון המקומי. הסיכום יתעדכן ברענון הבא.')
+            if result['status']=='unknown' and not result.get('source_failure'):
+                st.caption('נתון שלא התקבל ממקור תקף או לא ניתן לחשב נשאר חסר; החברה לא מקבלת אישור פיננסי אוטומטי.')
     if st.button('בדיקת מקורות נתונים',use_container_width=True):
         if mode==PRE_MODE:
             q,err=alpaca_quotes(['AAL'],alpaca_feed)
