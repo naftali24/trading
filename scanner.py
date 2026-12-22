@@ -18,6 +18,32 @@ def smart_choices(now):
     minute=now.hour*60+now.minute-570
     return [name for name,(a,b) in zip(NAMES,WINDOWS) if a<=minute<b]
 
+def ordinary_symbol(symbol,description='',typespecs=None,quote_type=None):
+    """Reject identifiable non-common issues without confusing a Class A/B share with a preferred series."""
+    raw=str(symbol or '').strip().upper()
+    if not raw:return None
+    if isinstance(typespecs,str):specs={x.lower() for x in re.findall(r'[a-z_]+',typespecs,re.I)}
+    elif isinstance(typespecs,(list,tuple,set)):specs={str(x).lower().strip().replace('-','_').replace(' ','_') for x in typespecs}
+    else:specs=set()
+    qt=str(quote_type or '').strip().lower()
+    if qt in {'etf','mutualfund','fund','bond','index','future','option','currency','cryptocurrency','warrant','preferred','preferred_stock','unit','right'}:return None
+    if specs.intersection({'preferred','preferred_stock','preference','warrant','right','unit','bond','fund','etf','closed_end_fund','spac'}):return None
+    desc=str(description or '')
+    if re.search(r'\b(?:preferred|preference)\s+(?:stock|shares?|securities|series)\b|\b(?:depositary|depository)\s+shares?\b.{0,100}\b(?:preferred|preference)\b',desc,re.I):return None
+    if re.search(r'\b(?:closed.end fund|exchange.traded fund|blank.check company|special purpose acquisition company)\b|(?:\s+-\s+|,\s*)(?:redeemable )?(?:warrants?|rights?|units?|notes?|debentures?)\b|\b(?:acquisition|merger)\s+(?:corp(?:oration)?|company|co)\.?\s*(?:$|[-,])',desc,re.I):return None
+    if re.search(r'[/.-]P[A-Z0-9]{1,5}$',raw) or re.search(r'[/.-](?:WS|WT|RT|RGT|WARRANTS?)$',raw) or any(x in raw for x in ('^','$')):return None
+    # Common stock share classes written with a slash/dot use Yahoo's dash notation.
+    normalized=raw.replace('/','-').replace('.','-')
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9-]{0,14}',normalized):return None
+    return normalized
+
+def clean_candidate_symbols(caps):
+    result={}
+    for t,cap in caps.items():
+        symbol=ordinary_symbol(t)
+        if symbol is not None:result[symbol]=cap
+    return result
+
 @st.cache_data(ttl=600, show_spinner=False)
 def yahoo_universe(lo,hi,capmin):
     # Yahoo screener filters server-side, before any candle requests.
@@ -26,7 +52,7 @@ def yahoo_universe(lo,hi,capmin):
         yf.EquityQuery('gte',['intradayprice',lo]),
         yf.EquityQuery('lte',['intradayprice',hi]),
         *([yf.EquityQuery('gte',['intradaymarketcap',capmin])] if capmin>0 else [])])
-    out={}; offset=0
+    out={}; excluded=0; offset=0
     while True:
         page=None
         for attempt in range(3):
@@ -44,16 +70,18 @@ def yahoo_universe(lo,hi,capmin):
         for item in quotes:
             t=item.get('symbol'); cap=item.get('marketCap'); price=item.get('regularMarketPrice')
             if t and isinstance(price,(int,float)) and lo<=price<=hi and (capmin==0 or (isinstance(cap,(int,float)) and cap>=capmin)):
-                out[t]=float(cap) if isinstance(cap,(int,float)) and math.isfinite(cap) else 0.0
+                symbol=ordinary_symbol(t,item.get('longName') or item.get('shortName'),quote_type=item.get('quoteType'))
+                if symbol:out[symbol]=float(cap) if isinstance(cap,(int,float)) and math.isfinite(cap) else 0.0
+                else:excluded+=1
         offset+=len(quotes)
         if offset>=int(page.get('total',offset)):break
-    return out
+    return out,excluded
 @st.cache_data(ttl=600, show_spinner=False)
 def nasdaq_universe(lo,hi,capmin):
     # Bulk snapshot: no individual candle requests before filtering.
     url='https://api.nasdaq.com/api/screener/stocks'
     headers={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36','Accept':'application/json, text/plain, */*','Referer':'https://www.nasdaq.com/','Origin':'https://www.nasdaq.com'}
-    out={}
+    out={};excluded=0
     def number(v):
         try:return float(str(v).replace('$','').replace(',','').strip())
         except (ValueError,TypeError):return float('nan')
@@ -68,24 +96,30 @@ def nasdaq_universe(lo,hi,capmin):
             if not rows and (offset==0 or (total is not None and offset<int(total))):raise RuntimeError(f'Nasdaq: missing rows for {exchange}')
             for row in rows:
                 t=str(row.get('symbol','')).strip(); price=number(row.get('lastsale')); cap=number(row.get('marketCap'))
-                if t and lo<=price<=hi and (capmin==0 or cap>=capmin):out[t.replace('.','-')]=cap if math.isfinite(cap) else 0.0
+                if t and lo<=price<=hi and (capmin==0 or cap>=capmin):
+                    symbol=ordinary_symbol(t,row.get('name') or row.get('companyName'))
+                    if symbol:out[symbol]=cap if math.isfinite(cap) else 0.0
+                    else:excluded+=1
             offset+=len(rows)
             if not rows or (total is not None and offset>=int(total)) or (total is None and len(rows)<1000):break
-    return out
+    return out,excluded
 
 @st.cache_data(ttl=900, show_spinner=False)
 def tradingview_universe(lo,hi,capmin):
-    out={}; offset=0
+    out={}; excluded=0; offset=0
     while True:
-        payload={'filter':[{'left':'exchange','operation':'in_range','right':['NASDAQ','NYSE','AMEX']},{'left':'type','operation':'equal','right':'stock'},{'left':'close','operation':'in_range','right':[lo,hi]},*([{'left':'market_cap_basic','operation':'egreater','right':capmin}] if capmin>0 else [])], 'columns':['name','close','market_cap_basic'], 'sort':{'sortBy':'volume' if capmin==0 else 'market_cap_basic','sortOrder':'desc'}, 'range':[offset,offset+500]}
+        payload={'filter':[{'left':'exchange','operation':'in_range','right':['NASDAQ','NYSE','AMEX']},{'left':'type','operation':'equal','right':'stock'},{'left':'close','operation':'in_range','right':[lo,hi]},*([{'left':'market_cap_basic','operation':'egreater','right':capmin}] if capmin>0 else [])], 'columns':['name','close','market_cap_basic','description','typespecs'], 'sort':{'sortBy':'volume' if capmin==0 else 'market_cap_basic','sortOrder':'desc'}, 'range':[offset,offset+500]}
         r=requests.post('https://scanner.tradingview.com/america/scan',json=payload,timeout=15);r.raise_for_status(); data=r.json(); rows=data['data']; total=int(data['totalCount'])
         if not rows and offset<total:raise RuntimeError('TradingView: incomplete page')
         for row in rows:
-            t,price,cap=row['d']
-            if t and price is not None and lo<=price<=hi and (capmin==0 or (cap is not None and cap>=capmin)):out[t.replace('.','-')]=float(cap) if cap is not None and math.isfinite(cap) else 0.0
+            t,price,cap,desc,spec=row['d']
+            if t and price is not None and lo<=price<=hi and (capmin==0 or (cap is not None and cap>=capmin)):
+                symbol=ordinary_symbol(t,desc,spec)
+                if symbol:out[symbol]=float(cap) if cap is not None and math.isfinite(cap) else 0.0
+                else:excluded+=1
         offset+=len(rows)
         if offset>=total:break
-    return out
+    return out,excluded
 
 @st.cache_data(ttl=600, show_spinner=False)
 def universe(lo,hi,capmin):
@@ -93,7 +127,8 @@ def universe(lo,hi,capmin):
     issues=[]; empty=[]
     for name,provider in [('TradingView',tradingview_universe),('Yahoo Finance',yahoo_universe),('Nasdaq',nasdaq_universe)]:
         try:
-            caps=provider(lo,hi,capmin)
+            caps,excluded=provider(lo,hi,capmin)
+            if excluded:issues.append(f'{name}: הוסרו בסינון ניירות ערך {excluded} פריטים (בכורה, סוגים אחרים או סימולים לא מתאימים)')
             if not isinstance(caps,dict):raise ValueError('תשובה לא תקינה')
             if caps:
                 try:write_universe_snapshot(caps,lo,hi,capmin,name)
@@ -135,6 +170,7 @@ def read_universe_snapshot(lo,hi,capmin):
         if obj['filters']!=[lo,hi,capmin] or not 0<=age<UNIVERSE_TTL:return None
         if not isinstance(obj['caps'],dict):return None
         caps={t:float(v) for t,v in obj['caps'].items() if finite(v) is not None and float(v)>=capmin}
+        caps=clean_candidate_symbols(caps)
         if caps:return caps,age
     except (OSError,ValueError,KeyError,TypeError):pass
     return None
@@ -150,7 +186,8 @@ def read_uploaded_universe(upload,lo,hi,capmin):
         price_lo,price_hi,marketcap=finite(r.filterMin),finite(r.filterMax),finite(r.marketCap)
         if price_lo==lo and price_hi==hi and marketcap is not None and marketcap>=capmin:
             t=str(r.Symbol).strip().upper()
-            if re.fullmatch(r'[A-Z0-9][A-Z0-9.-]{0,14}',t):caps[t]=marketcap
+            symbol=ordinary_symbol(t)
+            if symbol:caps[symbol]=marketcap
     if not caps:raise ValueError('אין בקובץ מועמדות לפי הגדרות המחיר ושווי השוק')
     return caps
 
@@ -170,8 +207,9 @@ def get_candidates(lo,hi,capmin,uploaded=None):
             raise RuntimeError('אין רשימה שמורה מתאימה. ניתן להעלות universe.csv בהגדרות או לנסות שוב מאוחר יותר.') from ex
     else:
         if issues:
-            with st.expander('מקורות שלא היו זמינים או לא החזירו מועמדות'):
+            with st.expander('פירוט סינון מקדים ומקורות נתונים'):
                 for issue in issues:st.write(issue)
+    caps=clean_candidate_symbols(caps)
     st.session_state['universe_key']=(lo,hi,capmin/1e6)
     st.session_state['universe_backup']=caps
     return caps,source
@@ -313,17 +351,25 @@ def news_fetch(symbol):
 def financial_gate(symbol,data,manual_veto):
     if symbol in manual_veto:return 'fail','פסילה ידנית בעקבות הודעה מהותית'
     f=data['financial'].get(symbol)
-    if not fresh(f,FIN_TTL):return 'unknown','אין בדיקה פיננסית תקפה (7 ימים)'
-    if f.get('status')!='pass':return f.get('status','unknown'),' | '.join(f.get('reasons',[]))
     n=data['news'].get(symbol)
-    # A flagged headline remains a veto until a successful news refresh clears it.
     if isinstance(n,dict) and n.get('status')=='flag':return 'fail','כותרת חשודה: '+' | '.join(n.get('titles',[]))
+    if not fresh(f,FIN_TTL):
+        if isinstance(f,dict) and f.get('status')=='fail':return 'fail','פסילה פיננסית קודמת (נדרש עדכון): '+' | '.join(f.get('reasons',[]))
+        return 'unknown','אין בדיקה פיננסית תקפה (7 ימים)'
+    if f.get('status')!='pass':return f.get('status','unknown'),' | '.join(f.get('reasons',[]))
     return 'pass','עבר סינון פיננסי'
 
-def financial_update(caps,force=False):
+def financial_update(caps,force=False,retry_unknown=False):
     data=load_financial()
     # Unknown or expired entries are retried on an explicit update only.
-    todo=[s for s in caps if force or not fresh(data['financial'].get(s),FIN_TTL) or data['financial'][s].get('status')=='unknown']
+    caps=clean_candidate_symbols(caps)
+    def needs_update(s):
+        f=data['financial'].get(s)
+        if force:return True
+        if isinstance(f,dict) and f.get('status')=='unknown':return retry_unknown or not fresh(f,24*3600)
+        if isinstance(f,dict) and not retry_unknown and time.time()-f.get('last_failed_attempt',0)<24*3600:return False
+        return not fresh(f,FIN_TTL)
+    todo=[s for s in caps if needs_update(s)]
     status=st.empty();bar=st.progress(0);done=0
     status.write(f'עדכון דוחות: {len(todo)} חברות דורשות בדיקה; הסריקה הרגילה אינה מחכה לעדכון זה.')
     try:
@@ -331,7 +377,14 @@ def financial_update(caps,force=False):
             for start in range(0,len(todo),12):
                 futures={pool.submit(financial_fetch,s):s for s in todo[start:start+12]}
                 for fut in as_completed(futures):
-                    s=futures[fut];data['financial'][s]=fut.result();done+=1
+                    s=futures[fut];result=fut.result()
+                    previous=data['financial'].get(s)
+                    if result.get('status')=='unknown' and isinstance(previous,dict) and previous.get('status') in ('pass','fail'):
+                        # Preserve last definitive result and its real original timestamp.
+                        # An unsuccessful refresh cannot erase a prior veto or renew a pass.
+                        previous.update({'last_failed_attempt':result.get('ts',time.time()),'last_refresh_error':' | '.join(result.get('reasons',[]))})
+                    else:data['financial'][s]=result
+                    done+=1
                     bar.progress(done/max(1,len(todo)))
                     status.write(f'דוחות: {done}/{len(todo)} | {s}')
                 save_financial(data)
@@ -348,19 +401,21 @@ def financial_update(caps,force=False):
                     done+=1;bar.progress(done/max(1,len(pending)))
                     status.write(f'בדיקת כותרות: {done}/{len(pending)} | {s}')
                 save_financial(data)
-        save_financial(data);bar.progress(1.0);status.success('עדכון הסתיים. אפשר לסרוק מניות בלי הורדת דוחות.')
+        save_financial(data);bar.progress(1.0)
+        states=[financial_gate(s,data,set())[0] for s in caps]
+        status.success(f'עדכון הסתיים | {states.count("pass")} עברו | {states.count("fail")} נפסלו | {states.count("unknown")} ללא דוח תקף. דוחות חסרים לא סומנו כתקינים.')
     except Exception as ex:status.error('עדכון לא הושלם: '+str(ex))
     return data
 
-def financial_summary(caps,data,veto):
+def financial_summary(caps,data,veto,allow_unknown=False):
     allowed={};audit=[]
     for symbol,marketcap in caps.items():
         state,reason=financial_gate(symbol,data,veto)
         f=data['financial'].get(symbol,{})
         n=data['news'].get(symbol,{})
-        if state=='pass':allowed[symbol]=marketcap
+        if state=='pass' or (allow_unknown and state=='unknown'):allowed[symbol]=marketcap
         stamp=f.get('ts')
-        audit.append({'Symbol':symbol,'מצב':{'pass':'עבר','fail':'נפסל','unknown':'חסר/ישן'}.get(state,'חסר/ישן'),'סיבה':reason,'עודכן':datetime.fromtimestamp(stamp,ZoneInfo('Asia/Jerusalem')).strftime('%d/%m %H:%M') if isinstance(stamp,(float,int)) else '—','כותרות':'נבדקו' if fresh(n,NEWS_TTL) and n.get('status')=='clear' else ('חשודה' if n.get('status')=='flag' else 'לא אומתו/ישנות')})
+        audit.append({'Symbol':symbol,'מצב':{'pass':'עבר','fail':'נפסל','unknown':'חסר/ישן'}.get(state,'חסר/ישן'),'סיבה':reason,'עודכן':datetime.fromtimestamp(stamp,ZoneInfo('Asia/Jerusalem')).strftime('%d/%m %H:%M') if isinstance(stamp,(float,int)) else '—','נכללת בסריקה':'כן' if symbol in allowed else 'לא','כותרות':'נבדקו' if fresh(n,NEWS_TTL) and n.get('status')=='clear' else ('חשודה' if n.get('status')=='flag' else 'לא אומתו/ישנות')})
     return allowed,audit
 
 
@@ -537,7 +592,7 @@ def add_quotes(rows,feed):
         row.update(quotes.get(row['Symbol'],{'מקור ספראד':FEED_LABELS[feed],'מצב ספראד':'לא התקבל'}))
     return err
 
-PRE_COLS=['Symbol','ציון','מחיר אחרון $','התנגדות $','מרחק בסנט',QUOTE_COL,'גיל בדקות','נגיעות','נר בדקות',
+PRE_COLS=['Symbol','ציון','מצב פיננסי','מחיר אחרון $','התנגדות $','מרחק בסנט',QUOTE_COL,'גיל בדקות','נגיעות','נר בדקות',
           'שפלים עולים /25','שהייה ליד התנגדות /20','קרבה להתנגדות /15','התכווצות תנודות /15','עוצמת התאוששות /10','סגירה ליד השיא /10','חוזק יחסי /5',
           'כיסוי מורחב','התנגדות הבאה $','מרווח עד התנגדות הבאה בסנט','נפח 15 דקות','נפח 30 דקות',QUOTE_AGE_COL,'מצב ספראד','זמן נתון בישראל','RSI','נפח יחסי','VWAP $','מרחק מ-VWAP בסנט','EMA20 $']
 
@@ -568,9 +623,10 @@ def prebreakout_panel(now,veto,updating):
         closing=now.replace(hour=16,minute=0,second=0,microsecond=0).astimezone(IL)
         st.warning(f'הסריקה החיה עדיין לא זמינה: שעות המסחר הרגילות בשעון ישראל {opening:%H:%M}–{closing:%H:%M}, ויש צורך בארבעה נרות סגורים מהיום. הנתונים עלולים להתעכב. חגים וימי מסחר מקוצרים אינם מזוהים אוטומטית.')
         st.info('אפשר להשתמש כעת במחולל החדשות במצב חדשות בלבד, או במעבדה ההיסטורית. בחר מחולל בראש הדף.')
-    key=('v15',lo,hi,cap,target,pre_gap,pre_min,pre_vwap,alpaca_feed,tuple(sorted(veto)),interval_minutes)
+    key=('v18',lo,hi,cap,target,pre_gap,pre_min,pre_vwap,alpaca_feed,tuple(sorted(veto)),interval_minutes,pre_allow_unknown)
     st.caption('ציון מורחב: '+', '.join(f'{k} {v}' for k,v in EXT_WEIGHTS.items())+'. אין פסילה לפי מדד בודד; אם חסר SPY, הציון מנורמל לפי המדדים הזמינים. נפח וספראד מוצגים בנפרד. מקור ספראד: '+FEED_LABELS[alpaca_feed]+'.')
     if not alpaca_credentials():st.info('Alpaca אינו מוגדר בשרת. הסריקה הטכנית תעבוד, אך עמודת הספראד תישאר ריקה. יש להגדיר מפתחות API ב-Render בלבד.')
+    if pre_allow_unknown:st.warning('נכללות גם מניות ללא דוח פיננסי תקף; הן מסומנות כחסר/ישן. פסילות ידועות עדיין מוחרגות.')
     previous=st.session_state.get('pre_result')
     refresh=st.button('רענן ספראדים בלבד',use_container_width=True,disabled=not(previous and previous[0]==key and previous[1] and alpaca_credentials()))
     if refresh and previous:
@@ -591,10 +647,11 @@ def prebreakout_panel(now,veto,updating):
         except Exception as ex:st.error(str(ex));return
         download_universe(caps,lo,hi,'pre_universe_download')
         available=len(caps)
-        caps,audit=financial_summary(caps,load_financial(),veto)
+        finance_snapshot=load_financial()
+        caps,audit=financial_summary(caps,finance_snapshot,veto,pre_allow_unknown)
         ts=list(caps)
-        st.write(f'מקור: {src} | {available} עברו סינון מחיר ושווי שוק לפי ההגדרה | {len(ts)} עברו בדיקה פיננסית | {sum(x["מצב"]=="חסר/ישן" for x in audit)} חסרים/ישנים')
-        if not ts:st.warning('אין מניות עם בדיקה פיננסית תקפה. יש לעדכן נתונים פיננסיים.');return
+        st.write(f'מקור: {src} | {available} עברו סינון מחיר ושווי שוק לפי ההגדרה | {len(ts)} נכללו בסריקה (לפי הגדרת דוחות חסרים) | {sum(x["מצב"]=="חסר/ישן" for x in audit)} חסרים/ישנים')
+        if not ts:st.warning('אין מניות מתאימות לפי הגדרת הסינון הפיננסי. אפשר לעדכן נתונים או לבחור בהגדרות הכללת מניות עם דוח חסר.');return
         rows=[];errors=[];charts={};done=0;halted=False;quote_failed=not bool(alpaca_credentials())
         try:
             benchmark=frame('SPY','1d' if interval_minutes==1 else '5d',f'{interval_minutes}m',require_volume=False)
@@ -609,7 +666,10 @@ def prebreakout_panel(now,veto,updating):
                 futures={pool.submit(scan_prebreakout,t,lo,hi,cap*1e6,target,caps[t],pre_gap/100,pre_min,pre_vwap,interval_minutes,benchmark):t for t in batch}
                 batch_rows=[]
                 for future in as_completed(futures):
-                    t=futures[future]; found,err,chart=future.result();rows.extend(found);batch_rows.extend(found)
+                    t=futures[future]; found,err,chart=future.result()
+                    fstate,freason=financial_gate(t,finance_snapshot,veto)
+                    for candidate in found:candidate.update({'מצב פיננסי':'עבר' if fstate=='pass' else 'חסר/ישן','סיבה פיננסית':freason})
+                    rows.extend(found);batch_rows.extend(found)
                     if found and chart is not None:charts[t]=chart
                     if err:errors.append((t,err))
                     done+=1;progress.progress(done/len(ts))
@@ -636,7 +696,10 @@ def prebreakout_panel(now,veto,updating):
     if result is None or result[0]!=key:return
     _,rows,errors,done,total,halted,stamp,charts=result
     finance=load_financial()
-    rows=[r for r in rows if financial_gate(r['Symbol'],finance,veto)[0]=='pass']
+    rows=[r for r in rows if (state:=financial_gate(r['Symbol'],finance,veto)[0])=='pass' or (state=='unknown' and pre_allow_unknown)]
+    for r in rows:
+        state,reason=financial_gate(r['Symbol'],finance,veto)
+        r.update({'מצב פיננסי':'עבר' if state=='pass' else 'חסר/ישן','סיבה פיננסית':reason})
     df=watch_rank(rows)
     st.write(f'סריקה {stamp} | נבדקו {done}/{total} | שגיאות/חסרים {len(errors)}'+(' | חלקית' if halted else ''))
     if df.empty:
@@ -651,6 +714,8 @@ def prebreakout_panel(now,veto,updating):
         row=df[df.Symbol==selected].iloc[0]
         st.write(f'{selected} | התנגדות משוערת: ${row["התנגדות $"]:.2f} | מחיר נתון אחרון: ${row["מחיר אחרון $"]:.2f} | נתון מלפני {row["גיל בדקות"]:.1f} דקות')
         st.write(row['פירוט מורחב'])
+        if row.get('מצב פיננסי')=='חסר/ישן':st.warning('אין דוח פיננסי תקף: '+str(row.get('סיבה פיננסית','')))
+        else:st.caption('בדיקה פיננסית: עבר')
         st.caption(f'ציון מורחב {row["ציון"]}/100 | כיסוי משקלים {row["כיסוי מורחב"]}/100 | ציון ארבעת המדדים הקודם {row["ציון בסיסי"]}/100')
         if pd.notna(row.get('התנגדות הבאה $')):st.caption(f'התנגדות נוספת שנצפתה היום: {row["התנגדות הבאה $"]:.2f}$ | מרווח בין הרמות: {row["מרווח עד התנגדות הבאה בסנט"]:.1f} סנט')
         draw_prebreakout_chart(charts.get(selected),row)
@@ -692,10 +757,12 @@ with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     manual=st.multiselect('אסטרטגיות לבחירה ידנית',NAMES,default=NAMES,disabled=mode!='בחירה ידנית')
     news=st.text_area('סימולים עם הודעה חיובית שאימתת היום','')
     veto_text=st.text_area('פסילה ידנית: סימולים עם הודעה שלילית שאימתת','')
+    pre_allow_unknown=st.checkbox('כלול בסריקה הטכנית גם מניות ללא דוח פיננסי תקף (מסומנות באזהרה)',value=False,key='pre_allow_unknown_v18',disabled=mode!=PRE_MODE)
     force_fin=st.checkbox('רענון דוחות מלא (גם אם טרם עבר שבוע)',value=False)
+    retry_unknown=st.checkbox('נסה שוב דוחות חסרים שנבדקו ב-24 השעות האחרונות',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 17 | בדיקת חדשות גם לפני הפתיחה | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | סינון פיננסי מחייב | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
+st.caption('גרסה 18 | סינון מניות בכורה וניירות שאינם רגילים | בדיקת חדשות גם לפני הפתיחה | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | פסילות פיננסיות ידועות מוחרגות; דוחות חסרים לפי בחירה | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
@@ -717,7 +784,7 @@ def panel():
             st.caption(f'מקור הרשימה: {source} | {len(update_caps)} מועמדות')
             if update_caps:
                 download_universe(update_caps,lo,hi,'financial_universe_download')
-                financial_update(update_caps,force_fin)
+                financial_update(update_caps,force_fin,retry_unknown)
             else:st.info('לא התקבלו מועמדות לעדכון פיננסי.')
             st.session_state.pop('result',None)
         except Exception as ex:
@@ -725,8 +792,9 @@ def panel():
     finance=load_financial()
     known=st.session_state.get('universe_backup',{}) if st.session_state.get('universe_key')==(lo,hi,cap) else {}
     if known:
-        eligible,audit=financial_summary(known,finance,veto)
-        st.write(f'בריאות פיננסית: {len(eligible)} עברו | {sum(x["מצב"]=="נפסל" for x in audit)} נפסלו | {sum(x["מצב"]=="חסר/ישן" for x in audit)} ללא בדיקה תקפה')
+        eligible,audit=financial_summary(known,finance,veto,pre_allow_unknown and mode==PRE_MODE)
+        st.write(f'בריאות פיננסית: {sum(x["מצב"]=="עבר" for x in audit)} עברו | {sum(x["מצב"]=="נפסל" for x in audit)} נפסלו | {sum(x["מצב"]=="חסר/ישן" for x in audit)} ללא בדיקה תקפה')
+        st.caption(f'{len(eligible)} מניות ייכללו בסריקה לפי ההגדרה. לא מחושב ציון פיננסי מתוך נתונים חסרים.')
         with st.expander('פירוט הבדיקה הפיננסית (לא איתותי מסחר)'):
             st.dataframe(pd.DataFrame(audit),hide_index=True,use_container_width=True)
     elif not finance['financial']:
