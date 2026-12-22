@@ -33,7 +33,7 @@ def render_history(get_candidates):
     delays=st.multiselect('עיכובים להשוואה בדקות',[0,5,10,15],[0,5,10,15],key='hist_delays')
     modes=st.multiselect('שיטות כניסה',list(MODES),list(MODES),key='hist_entries')
     targets=st.multiselect('יעדים נוספים בסנט',[10,15,20,30,40],[10,15,20,30,40],key='hist_targets')
-    check_news=st.checkbox('בדוק חדשות Alpaca שהיו זמינות בזמן האיתות',value=False,key='hist_news')
+    check_news=st.checkbox('בדוק חדשות Alpaca וציון חדשות בזמן ההחלטה',value=False,key='hist_news')
     st.caption('עלות מחיר משוערת מופחתת משני הצדדים. אם יעד וסטופ באותו נר — סטופ קודם. אין מידע על ביצוע בפועל, תור או נזילות ל-1,000 מניות.')
     if st.button('הפעל בדיקה היסטורית',type='primary',key='hist_run'):
         if not delays or not modes:st.warning('בחר עיכוב ושיטת כניסה.');return
@@ -70,19 +70,20 @@ def render_history(get_candidates):
                 if len(daydf)<4:issues.append((s,src,f'{day}: פחות מארבעה נרות'));continue
                 sigs=signals(daydf,lo,hi,gap/100,benchmark)
                 datasets[(s,str(day))]=(daydf,sigs,src)
+                news_cache={}
                 for m in modes:
                     for delay in delays:
                         for tar in sorted(set(targets+[target])):
-                            rows=simulate(daydf,sigs,m,delay,tar/100,stop/100,hold,cost/100,gap/100,score,score_key,ns)
+                            rows=simulate(daydf,sigs,m,delay,tar/100,stop/100,hold,cost/100,gap/100,score,score_key,ns,news_cache)
                             for r in rows:r.update({'Symbol':s,'יום':str(day),'מקור':src})
                             allrows.extend(rows)
             p.progress((i+1)/len(symbols))
             if allrows:
                 df=pd.DataFrame(allrows);preview.dataframe(summarize(df[df['יעד בסנט']==target],['שיטת כניסה','עיכוב דקות'],shares,commission),hide_index=True,use_container_width=True)
-        st.session_state['hist_saved']=(pd.DataFrame(allrows),datasets,issues,target,shares,commission,gap,lo,hi,feed,score,score_key)
+        st.session_state['hist_saved_v16']=(pd.DataFrame(allrows),datasets,issues,target,shares,commission,gap,lo,hi,feed,score,score_key)
         preview.empty();msg.success('הבדיקה הסתיימה.')
-    if 'hist_saved' not in st.session_state:return
-    df,datasets,issues,tgt,nshares,fee,oldgap,oldlo,oldhi,oldfeed,oldscore,oldkey=st.session_state['hist_saved']
+    if 'hist_saved_v16' not in st.session_state:return
+    df,datasets,issues,tgt,nshares,fee,oldgap,oldlo,oldhi,oldfeed,oldscore,oldkey=st.session_state['hist_saved_v16']
     st.caption(f'תוצאות שמורות: {len(datasets)} צירופי מניה ויום; יעד עיקרי {tgt} סנט, {nshares} מניות, עמלה משוערת {fee:g}$, סף {oldscore}.')
     if not df.empty:
         base=df[df['יעד בסנט']==tgt]
@@ -95,6 +96,13 @@ def render_history(get_candidates):
         if (base['חדשות בהחלטה']!='לא נבדק').any():
             st.subheader('חדשות בזמן ההחלטה — לפי הכיסוי הזמין')
             st.dataframe(summarize(base[base['חדשות בהחלטה']!='לא נבדק'],['שיטת כניסה','עיכוב דקות','חדשות בהחלטה'],nshares,fee),hide_index=True,use_container_width=True)
+        if 'ציון חדשות' in base and base['ציון חדשות'].notna().any():
+            st.subheader('בדיקת ציון חדשות מול ציון טכני')
+            comparison=base.loc[base['ציון חדשות'].notna()].copy()
+            comparison['טווח ציון חדשות']=pd.cut(comparison['ציון חדשות'],[-1,39,59,79,100],labels=['0–39','40–59','60–79','80–100']).astype(str)
+            comparison['טווח ציון טכני']=pd.cut(comparison['ציון מורחב'],[-1,39,59,79,100],labels=['0–39','40–59','60–79','80–100']).astype(str)
+            st.dataframe(summarize(comparison,['שיטת כניסה','עיכוב דקות','טווח ציון חדשות','טווח ציון טכני'],nshares,fee),hide_index=True,use_container_width=True)
+            st.caption('ציון חדשות חושב לפי מידע שהיה זמין בהחלטה והמחיר שהיה ידוע אז. מדגם תצפיתי בלבד, לא הסתברות מכוילת.')
         with st.expander('פירוט כל האיתותים והעסקאות המדומות'):
             view=df.copy()
             for col in ['איתות ISO','החלטה ISO','כניסה ISO','יציאה ISO']:
