@@ -564,7 +564,10 @@ def prebreakout_panel(now,veto,updating):
     st.caption('רזולוציה אוטומטית לפי שעון ישראל: עד 17:29 — דקה; מ-17:30 — 5 דקות. סריקה שהחלה שומרת על הרזולוציה שלה.')
     session_open=now.weekday()<5 and 570+4*interval_minutes<=now.hour*60+now.minute<960
     if not session_open:
-        st.caption('הסריקה זמינה בימי חול לאחר ארבעה נרות סגורים ועד 16:00 בניו יורק. חגים וקיצור מסחר אינם מזוהים אוטומטית.')
+        opening=now.replace(hour=9,minute=30,second=0,microsecond=0).astimezone(IL)
+        closing=now.replace(hour=16,minute=0,second=0,microsecond=0).astimezone(IL)
+        st.warning(f'הסריקה החיה עדיין לא זמינה: שעות המסחר הרגילות בשעון ישראל {opening:%H:%M}–{closing:%H:%M}, ויש צורך בארבעה נרות סגורים מהיום. הנתונים עלולים להתעכב. חגים וימי מסחר מקוצרים אינם מזוהים אוטומטית.')
+        st.info('אפשר להשתמש כעת במחולל החדשות במצב חדשות בלבד, או במעבדה ההיסטורית. בחר מחולל בראש הדף.')
     key=('v15',lo,hi,cap,target,pre_gap,pre_min,pre_vwap,alpaca_feed,tuple(sorted(veto)),interval_minutes)
     st.caption('ציון מורחב: '+', '.join(f'{k} {v}' for k,v in EXT_WEIGHTS.items())+'. אין פסילה לפי מדד בודד; אם חסר SPY, הציון מנורמל לפי המדדים הזמינים. נפח וספראד מוצגים בנפרד. מקור ספראד: '+FEED_LABELS[alpaca_feed]+'.')
     if not alpaca_credentials():st.info('Alpaca אינו מוגדר בשרת. הסריקה הטכנית תעבוד, אך עמודת הספראד תישאר ריקה. יש להגדיר מפתחות API ב-Render בלבד.')
@@ -692,7 +695,7 @@ with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     force_fin=st.checkbox('רענון דוחות מלא (גם אם טרם עבר שבוע)',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 16 | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | סינון פיננסי מחייב | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
+st.caption('גרסה 17 | בדיקת חדשות גם לפני הפתיחה | ציון חדשות עצמאי + שבעה מדדי מחיר + גרף התנגדות ומחזורים | נרות דקה עד 17:30, אחר כך 5 דקות | סינון פיננסי מחייב | הציון הוא דירוג תבנית, לא הסתברות לפריצה.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
