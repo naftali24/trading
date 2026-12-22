@@ -25,7 +25,7 @@ def yahoo_universe(lo,hi,capmin):
         yf.EquityQuery('is-in',['exchange','NMS','NGM','NCM','NYQ','ASE']),
         yf.EquityQuery('gte',['intradayprice',lo]),
         yf.EquityQuery('lte',['intradayprice',hi]),
-        yf.EquityQuery('gte',['intradaymarketcap',capmin])])
+        *([yf.EquityQuery('gte',['intradaymarketcap',capmin])] if capmin>0 else [])])
     out={}; offset=0
     while True:
         page=None
@@ -43,8 +43,8 @@ def yahoo_universe(lo,hi,capmin):
             break
         for item in quotes:
             t=item.get('symbol'); cap=item.get('marketCap'); price=item.get('regularMarketPrice')
-            if t and isinstance(cap,(int,float)) and isinstance(price,(int,float)) and lo<=price<=hi and cap>=capmin:
-                out[t]=cap
+            if t and isinstance(price,(int,float)) and lo<=price<=hi and (capmin==0 or (isinstance(cap,(int,float)) and cap>=capmin)):
+                out[t]=float(cap) if isinstance(cap,(int,float)) and math.isfinite(cap) else 0.0
         offset+=len(quotes)
         if offset>=int(page.get('total',offset)):break
     return out
@@ -68,7 +68,7 @@ def nasdaq_universe(lo,hi,capmin):
             if not rows and (offset==0 or (total is not None and offset<int(total))):raise RuntimeError(f'Nasdaq: missing rows for {exchange}')
             for row in rows:
                 t=str(row.get('symbol','')).strip(); price=number(row.get('lastsale')); cap=number(row.get('marketCap'))
-                if t and lo<=price<=hi and cap>=capmin:out[t.replace('.','-')]=cap
+                if t and lo<=price<=hi and (capmin==0 or cap>=capmin):out[t.replace('.','-')]=cap if math.isfinite(cap) else 0.0
             offset+=len(rows)
             if not rows or (total is not None and offset>=int(total)) or (total is None and len(rows)<1000):break
     return out
@@ -77,12 +77,12 @@ def nasdaq_universe(lo,hi,capmin):
 def tradingview_universe(lo,hi,capmin):
     out={}; offset=0
     while True:
-        payload={'filter':[{'left':'exchange','operation':'in_range','right':['NASDAQ','NYSE','AMEX']},{'left':'type','operation':'equal','right':'stock'},{'left':'close','operation':'in_range','right':[lo,hi]},{'left':'market_cap_basic','operation':'egreater','right':capmin}], 'columns':['name','close','market_cap_basic'], 'sort':{'sortBy':'market_cap_basic','sortOrder':'desc'}, 'range':[offset,offset+500]}
+        payload={'filter':[{'left':'exchange','operation':'in_range','right':['NASDAQ','NYSE','AMEX']},{'left':'type','operation':'equal','right':'stock'},{'left':'close','operation':'in_range','right':[lo,hi]},*([{'left':'market_cap_basic','operation':'egreater','right':capmin}] if capmin>0 else [])], 'columns':['name','close','market_cap_basic'], 'sort':{'sortBy':'volume' if capmin==0 else 'market_cap_basic','sortOrder':'desc'}, 'range':[offset,offset+500]}
         r=requests.post('https://scanner.tradingview.com/america/scan',json=payload,timeout=15);r.raise_for_status(); data=r.json(); rows=data['data']; total=int(data['totalCount'])
         if not rows and offset<total:raise RuntimeError('TradingView: incomplete page')
         for row in rows:
             t,price,cap=row['d']
-            if t and price is not None and cap is not None and lo<=price<=hi and cap>=capmin:out[t.replace('.','-')]=cap
+            if t and price is not None and lo<=price<=hi and (capmin==0 or (cap is not None and cap>=capmin)):out[t.replace('.','-')]=float(cap) if cap is not None and math.isfinite(cap) else 0.0
         offset+=len(rows)
         if offset>=total:break
     return out
@@ -419,29 +419,29 @@ NY=ZoneInfo('America/New_York')
 IL=ZoneInfo('Asia/Jerusalem')
 
 def resistance_cluster(d,max_gap):
-    """Find two separated, rejected highs near a common price, using closed bars."""
+    """Find separated, rejected highs; a single local peak is an eligible watch reference."""
     high=d.High.to_numpy(dtype=float)
     low=d.Low.to_numpy(dtype=float)
     close=d.Close.to_numpy(dtype=float)
     p=close[-1]
     # Ignore old intraday peaks beyond the most recent two hours.
-    start=max(1,len(d)-24)
+    start=max(0,len(d)-24)
     tol=min(.03,max(.01,p*.0015))
     peaks=[]
     for i in range(start,len(d)-1):
         end=min(i+3,len(d))
-        if high[i]>=high[i-1] and high[i]>=high[i+1] and high[i]-min(low[i+1:end])>=tol:
+        if (i==0 or high[i]>=high[i-1]) and high[i]>=high[i+1] and high[i]-min(low[i+1:end])>=tol:
             peaks.append(i)
     choices=[]
     for i in peaks:
         level=high[i]
-        # At least two distinct touches, not a plateau of consecutive candles.
+        # Count distinct touches; one is enough. Adjacent plateau bars are not independent.
         ids=[j for j in peaks if abs(high[j]-level)<=tol]
         touches=[]
         for j in ids:
             if not touches or j-touches[-1]>=3:
                 touches.append(j)
-        if len(touches)<2:continue
+        if not touches:continue
         level=max(high[j] for j in ids)
         gap=level-p
         if gap<=1e-8 or gap>max_gap+1e-8:continue
@@ -450,7 +450,7 @@ def resistance_cluster(d,max_gap):
         choices.append((gap,-len(touches),level,len(touches),touches[-1]))
     return min(choices) if choices else None
 
-def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score):
+def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score,vwap_mode="שניהם"):
     if raw.empty:return [],'אין נתוני נרות'
     # Session-specific data, previous sessions serve only as indicator warm-up.
     raw=raw.sort_index()
@@ -465,7 +465,7 @@ def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score
     last_end=d.index[-1]+pd.Timedelta(minutes=5)
     age=(pd.Timestamp(now)-last_end).total_seconds()/60
     if not 0<=age<=PRE_MAX_AGE:return [],'נתוני הנרות ישנים מדי (מעל 30 דקות)'
-    if len(d)<6:return [],'טרם הצטברו 6 נרות סגורים מהיום'
+    if len(d)<4:return [],'טרם הצטברו 4 נרות סגורים מהיום'
     p=float(d.Close.iloc[-1])
     if not lo<=p<=hi or not math.isfinite(marketcap) or marketcap<capmin:return [],None
     match=resistance_cluster(d,max_gap)
@@ -480,67 +480,147 @@ def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score
     gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1]
     loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1]
     rsi=50.0 if gain==0 and loss==0 else (100.0 if loss==0 else 100-100/(1+gain/loss))
-    # Recent 15 min volume compared with preceding 15–30 min, not daily RVOL.
-    recent=d.Volume.iloc[-3:].mean()
-    prior=d.Volume.iloc[-9:-3].mean()
+    # Compare equal recent / prior windows; 10 min each early, 15 min each later.
+    n=3 if len(d)>=6 else 2
+    recent=d.Volume.iloc[-n:].mean()
+    prior=d.Volume.iloc[-2*n:-n].mean()
     vr=float(recent/prior) if prior>0 else float('nan')
     if not all(math.isfinite(x) for x in (vw,rsi,vr,float(ema.iloc[-1]),float(ema.iloc[-4]))) or vw<=0:
         return [],'חסרים נתונים לחישוב התנאים'
-    range_recent=float(d.High.iloc[-3:].max()-d.Low.iloc[-3:].min())
-    range_previous=float(d.High.iloc[-6:-3].max()-d.Low.iloc[-6:-3].min())
+    range_recent=float(d.High.iloc[-n:].max()-d.Low.iloc[-n:].min())
+    range_previous=float(d.High.iloc[-2*n:-n].max()-d.Low.iloc[-2*n:-n].min())
+    if (vwap_mode=='מעל VWAP' and p<=vw) or (vwap_mode=='מתחת VWAP' and p>=vw):return [],None
     checks=[
-        ('מחיר מעל VWAP',p>vw),
-        ('שפלים עולים',d.Low.iloc[-3:].min()>d.Low.iloc[-6:-3].min()),
+        ('מומנטום עולה בשני הנרות האחרונים',p>d.Close.iloc[-3] and p>=d.Close.iloc[-2]),
+        ('שפלים עולים',d.Low.iloc[-n:].min()>d.Low.iloc[-2*n:-n].min()),
         ('EMA20 עולה והמחיר מעליו',ema.iloc[-1]>ema.iloc[-4] and p>ema.iloc[-1]),
         ('RSI בין 50 ל-75',50<=rsi<=75),
         ('נפח מתחזק (פי 1.10 לפחות)',vr>=1.10),
         ('טווח מתכנס',range_recent<=.12+1e-8 and range_recent<=range_previous+1e-8),
     ]
     count=sum(bool(ok) for _,ok in checks)
-    # Above VWAP is mandatory; partial matches below the technical threshold are omitted.
-    if not checks[0][1] or count<min_score:return [],None
+    # VWAP and spread do not enter the technical score.
+    if count<min_score:return [],None
     row={'Symbol':'','ציון':round(100*count/len(checks)),'תנאים':f'{count}/6',
          'מחיר אחרון $':round(p,2),'התנגדות $':round(level,2),'מרחק בסנט':round(gap*100,1),
-         'נגיעות':touches,'VWAP $':round(vw,2),'EMA20 $':round(float(ema.iloc[-1]),2),
-         'RSI':round(float(rsi),1),'נפח יחסי':round(vr,2),'שינוי מהפתיחה %':round(ret(d)*100,2),
-         'יעד חשבונאי $':round(p+target,2),'שווי מיליון $':round(marketcap/1e6),
+         'נגיעות':touches,'VWAP $':round(vw,2),'מרחק מ-VWAP בסנט':round((p-vw)*100,1),'EMA20 $':round(float(ema.iloc[-1]),2),
+         'RSI':round(float(rsi),1),'נפח יחסי':round(vr,2),'חלון נפח דקות':n*5,'נפח 15 דקות':float(d.Volume.tail(3).sum()) if len(d)>=3 and d.index[-1]-d.index[-3]==pd.Timedelta(minutes=10) else None,'נפח 30 דקות':float(d.Volume.tail(6).sum()) if len(d)>=6 and d.index[-1]-d.index[-6]==pd.Timedelta(minutes=25) else None,'שינוי מהפתיחה %':round(ret(d)*100,2),
+         'יעד חשבונאי $':round(p+target,2),'שווי מיליון $':round(marketcap/1e6) if marketcap>0 else None,
          'זמן נתון בישראל':last_end.tz_convert(IL).strftime('%d/%m %H:%M'),
          'זמן נתון ISO':last_end.isoformat(),'גיל בדקות':round(age,1),
          'תנאים מפורטים':' | '.join(('✓ ' if ok else '✗ ')+label for label,ok in checks)}
     return [row],None
 
-def scan_prebreakout(t,lo,hi,capmin,target,marketcap,max_gap,min_score):
+def scan_prebreakout(t,lo,hi,capmin,target,marketcap,max_gap,min_score,vwap_mode="שניהם"):
     try:
         # Only one request per symbol: 5 days warm the 20-bar EMA / 14-bar RSI.
         d=frame(t,'5d','5m')
-        rows,err=evaluate_prebreakout(d,datetime.now(NY),lo,hi,marketcap,capmin,target,max_gap,min_score)
+        rows,err=evaluate_prebreakout(d,datetime.now(NY),lo,hi,marketcap,capmin,target,max_gap,min_score,vwap_mode)
         for row in rows:row['Symbol']=t
         return rows,err
     except Exception as ex:return [],str(ex)[:180]
 
+# Read-only Alpaca market-data quotes. Credentials are server-side only.
+ALPACA_URL='https://data.alpaca.markets/v2/stocks/quotes/latest'
+FEED_LABELS={'iex':'IEX (בורסה אחת)','sip':'SIP (כלל השוק, לפי הרשאה)','delayed_sip':'SIP מעוכב 15 דקות'}
+QUOTE_COL='ספראד Alpaca בסנט'
+QUOTE_AGE_COL='גיל ספראד בדקות'
+QUOTE_DEFAULTS={QUOTE_COL:None,'Alpaca BID $':None,'Alpaca ASK $':None,'זמן ספראד בישראל':'—','זמן ספראד ISO':None,'מקור ספראד':'—','מצב ספראד':'טרם התקבל'}
+
+def alpaca_credentials():
+    key=next((os.environ.get(k) for k in ('APCA_API_KEY_ID','ALPACA_API_KEY_ID','ALPACA_KEY_ID','ALPACA_API_KEY','APCA-API-KEY-ID') if os.environ.get(k)),None)
+    secret=next((os.environ.get(k) for k in ('APCA_API_SECRET_KEY','ALPACA_API_SECRET_KEY','ALPACA_SECRET_KEY','ALPACA_API_SECRET','APCA-API-SECRET-KEY') if os.environ.get(k)),None)
+    return (key,secret) if key and secret else None
+
+def parse_alpaca_quote(quote,feed,now=None):
+    result=dict(QUOTE_DEFAULTS)
+    result['מקור ספראד']=FEED_LABELS.get(feed,feed)
+    result['מצב ספראד']='אין ציטוט תקין'
+    if not isinstance(quote,dict):return result
+    bid=finite(quote.get('bp'));ask=finite(quote.get('ap'))
+    if bid is None or ask is None or bid<=0 or ask<bid:return result
+    try:
+        ts=pd.Timestamp(quote.get('t'))
+        if pd.isna(ts) or ts.tzinfo is None:return result
+        stamp=pd.Timestamp(now or datetime.now(NY))
+        if ts>stamp+pd.Timedelta(seconds=5):return result
+    except (TypeError,ValueError,OverflowError):return result
+    result.update({QUOTE_COL:round((ask-bid)*100,3),'Alpaca BID $':bid,'Alpaca ASK $':ask,
+                   'זמן ספראד בישראל':ts.tz_convert(IL).strftime('%d/%m %H:%M:%S'),
+                   'זמן ספראד ISO':ts.isoformat(),'מצב ספראד':'התקבל'})
+    return result
+
+def alpaca_quotes(symbols,feed):
+    credentials=alpaca_credentials()
+    if not credentials:return {},'חסרים מפתחות Alpaca ב-Render'
+    if feed not in FEED_LABELS:return {},'מקור Alpaca לא תקין'
+    key,secret=credentials
+    out={}
+    symbols=list(dict.fromkeys(symbols))
+    for start in range(0,len(symbols),100):
+        batch=symbols[start:start+100]
+        # Yahoo often writes share classes with a hyphen, Alpaca with a dot.
+        mapping={t:t.replace('-','.') for t in batch}
+        try:
+            r=requests.get(ALPACA_URL,params={'symbols':','.join(mapping.values()),'feed':feed,'currency':'USD'},
+                           headers={'APCA-API-KEY-ID':key,'APCA-API-SECRET-KEY':secret,'Accept':'application/json'},timeout=8)
+            if r.status_code!=200:
+                return out,f'Alpaca HTTP {r.status_code} (בדוק מפתחות, הרשאת feed או מגבלת בקשות)'
+            data=r.json().get('quotes')
+            if not isinstance(data,dict):return out,'Alpaca: תשובה לא תקינה'
+            for t,alpaca_t in mapping.items():
+                out[t]=parse_alpaca_quote(data.get(alpaca_t),feed)
+        except (requests.RequestException,ValueError,AttributeError):
+            return out,'Alpaca: לא ניתן לקבל ציטוטים כרגע'
+    return out,None
+
+def add_quotes(rows,feed):
+    quotes,err=alpaca_quotes([r['Symbol'] for r in rows],feed)
+    for row in rows:
+        row.update(QUOTE_DEFAULTS)
+        row.update(quotes.get(row['Symbol'],{'מקור ספראד':FEED_LABELS[feed],'מצב ספראד':'לא התקבל'}))
+    return err
+
 PRE_COLS=['Symbol','מחיר אחרון $','התנגדות $','מרחק בסנט','תנאים','נגיעות',
-          'גיל בדקות','זמן נתון בישראל','RSI','נפח יחסי','VWAP $','EMA20 $']
+          QUOTE_COL,QUOTE_AGE_COL,'מצב ספראד','גיל בדקות','זמן נתון בישראל','RSI','נפח יחסי','VWAP $','מרחק מ-VWAP בסנט','נפח 15 דקות','נפח 30 דקות','EMA20 $']
 
 def watch_rank(rows,now=None):
     if not rows:return pd.DataFrame()
     now=pd.Timestamp(now or datetime.now(NY))
     df=pd.DataFrame(rows)
+    for column,value in QUOTE_DEFAULTS.items():
+        if column not in df:df[column]=value
+    df[QUOTE_AGE_COL]=((now-pd.to_datetime(df['זמן ספראד ISO'],utc=True,errors='coerce',format='mixed')).dt.total_seconds()/60).round(2)
+    stale=df[QUOTE_AGE_COL].notna() & (df[QUOTE_AGE_COL]>np.where(df['מקור ספראד']==FEED_LABELS['delayed_sip'],20,1))
+    df.loc[stale,'מצב ספראד']='ישן — בדוק בבנק'
     df['גיל בדקות']=((now-pd.to_datetime(df['זמן נתון ISO'],utc=True)).dt.total_seconds()/60).round(1)
     df=df[(df['גיל בדקות']>=0)&(df['גיל בדקות']<=PRE_MAX_AGE)]
     return df.sort_values(['ציון','מרחק בסנט','נגיעות','גיל בדקות'],ascending=[False,True,False,True],kind='stable')
 
 def watch_table(df):
-    return df[PRE_COLS].style.format({'מחיר אחרון $':'{:.2f}','התנגדות $':'{:.2f}','מרחק בסנט':'{:.1f}','גיל בדקות':'{:.1f}','RSI':'{:.1f}','נפח יחסי':'{:.2f}','VWAP $':'{:.2f}','EMA20 $':'{:.2f}'})
+    return df[PRE_COLS].style.format({'מחיר אחרון $':'{:.2f}','התנגדות $':'{:.2f}','מרחק בסנט':'{:.1f}','גיל בדקות':'{:.1f}','RSI':'{:.1f}','נפח יחסי':'{:.2f}','VWAP $':'{:.2f}','EMA20 $':'{:.2f}',QUOTE_COL:'{:.2f}',QUOTE_AGE_COL:'{:.2f}','מרחק מ-VWAP בסנט':'{:.1f}','נפח 15 דקות':'{:,.0f}','נפח 30 דקות':'{:,.0f}'},na_rep='—')
 
 def prebreakout_panel(now,veto,updating):
     st.subheader('מניות שמתקרבות להתנגדות')
     st.info('רשימת מעקב בלבד, לפי נרות של 5 דקות שעשויים להיות מעוכבים ב-15 דקות או יותר. לפני פעולה יש לאמת בבנק הפועלים שהמחיר עדיין קרוב להתנגדות, ולא כבר פרץ או נחלש.')
-    session_open=now.weekday()<5 and 600<=now.hour*60+now.minute<960
+    session_open=now.weekday()<5 and 590<=now.hour*60+now.minute<960
     if not session_open:
-        st.caption('הסריקה זמינה בימי חול מ-10:00 עד 16:00 בניו יורק. חגים וקיצור מסחר אינם מזוהים אוטומטית.')
-    key=(lo,hi,cap,target,pre_gap,pre_min,tuple(sorted(veto)))
+        st.caption('הסריקה זמינה בימי חול מ-09:50 עד 16:00 בניו יורק. חגים וקיצור מסחר אינם מזוהים אוטומטית.')
+    key=(lo,hi,cap,target,pre_gap,pre_min,pre_vwap,alpaca_feed,tuple(sorted(veto)))
+    st.caption('ספראד Alpaca מוצג בסנטים בלבד, ללא השפעה על הציון או הסינון. מקור: '+FEED_LABELS[alpaca_feed]+'; גיל הציטוט מוצג בנפרד מגיל הנרות.')
+    if not alpaca_credentials():st.info('Alpaca אינו מוגדר בשרת. הסריקה הטכנית תעבוד, אך עמודת הספראד תישאר ריקה. יש להגדיר מפתחות API ב-Render בלבד.')
+    previous=st.session_state.get('pre_result')
+    refresh=st.button('רענן ספראדים בלבד',use_container_width=True,disabled=not(previous and previous[0]==key and previous[1] and alpaca_credentials()))
+    if refresh and previous:
+        visible=watch_rank(previous[1])
+        symbols=set(visible.Symbol) if not visible.empty else set()
+        records=[r for r in previous[1] if r['Symbol'] in symbols]
+        if records:
+            err=add_quotes(records,alpaca_feed)
+            if err:st.warning(err)
+        else:st.info('אין מועמדות תקפות לרענון ספראדים.')
     run=st.button('סרוק מועמדות לפני פריצה',type='primary',use_container_width=True,disabled=not session_open)
-    if session_open and (run or (auto and not updating)):
+    if session_open and (run or (auto and not updating and not refresh)):
         st.session_state.pop('pre_result',None)
         if lo>hi:st.warning('בדוק את טווח המחירים');return
         try:
@@ -551,17 +631,18 @@ def prebreakout_panel(now,veto,updating):
         available=len(caps)
         caps,audit=financial_summary(caps,load_financial(),veto)
         ts=list(caps)
-        st.write(f'מקור: {src} | {available} עברו מחיר ושווי שוק | {len(ts)} עברו בדיקה פיננסית | {sum(x["מצב"]=="חסר/ישן" for x in audit)} חסרים/ישנים')
+        st.write(f'מקור: {src} | {available} עברו סינון מחיר ושווי שוק לפי ההגדרה | {len(ts)} עברו בדיקה פיננסית | {sum(x["מצב"]=="חסר/ישן" for x in audit)} חסרים/ישנים')
         if not ts:st.warning('אין מניות עם בדיקה פיננסית תקפה. יש לעדכן נתונים פיננסיים.');return
-        rows=[];errors=[];done=0;halted=False
+        rows=[];errors=[];done=0;halted=False;quote_failed=not bool(alpaca_credentials())
         progress=st.progress(0);status=st.empty();live=st.empty()
         live.caption('ממתין למועמדת הראשונה...')
         with ThreadPoolExecutor(max_workers=4) as pool:
             for start in range(0,len(ts),20):
                 batch=ts[start:start+20]
-                futures={pool.submit(scan_prebreakout,t,lo,hi,cap*1e6,target,caps[t],pre_gap/100,pre_min):t for t in batch}
+                futures={pool.submit(scan_prebreakout,t,lo,hi,cap*1e6,target,caps[t],pre_gap/100,pre_min,pre_vwap):t for t in batch}
+                batch_rows=[]
                 for future in as_completed(futures):
-                    t=futures[future]; found,err=future.result();rows.extend(found)
+                    t=futures[future]; found,err=future.result();rows.extend(found);batch_rows.extend(found)
                     if err:errors.append((t,err))
                     done+=1;progress.progress(done/len(ts))
                     status.write(f'נבדקו {done}/{len(ts)} | מועמדות: {len(rows)} | חסרים/שגיאות: {len(errors)}')
@@ -570,6 +651,13 @@ def prebreakout_panel(now,veto,updating):
                         if not visible.empty:
                             live.dataframe(watch_table(visible.head(6)),hide_index=True,use_container_width=True)
                         else:live.info('אין מועמדות עם נתון שגילו עד 30 דקות.')
+                if batch_rows and not quote_failed:
+                    quote_err=add_quotes(batch_rows,alpaca_feed)
+                    if quote_err:
+                        st.warning(quote_err+'; הסריקה הטכנית ממשיכה ללא ספראד.')
+                        quote_failed=True
+                    visible=watch_rank(rows)
+                    if not visible.empty:live.dataframe(watch_table(visible.head(6)),hide_index=True,use_container_width=True)
                 # Avoid repeatedly hammering a provider that explicitly refuses requests.
                 denied=sum(any(x in err.lower() for x in ('401','403','429','rate limit','too many requests','forbidden')) for _,err in errors)
                 if denied>=8:
@@ -595,10 +683,14 @@ def prebreakout_panel(now,veto,updating):
         row=top[top.Symbol==selected].iloc[0]
         st.write(f'{selected} | התנגדות משוערת: ${row["התנגדות $"]:.2f} | מחיר נתון אחרון: ${row["מחיר אחרון $"]:.2f} | נתון מלפני {row["גיל בדקות"]:.1f} דקות')
         st.write(row['תנאים מפורטים'])
+        if pd.notna(row.get(QUOTE_COL)):
+            st.write(f'Alpaca: BID {row["Alpaca BID $"]:.4f} | ASK {row["Alpaca ASK $"]:.4f} | ספראד {row[QUOTE_COL]:.2f} סנט | {row["זמן ספראד בישראל"]} | {row["מקור ספראד"]} | גיל {row[QUOTE_AGE_COL]:.2f} דק׳')
+        else:st.caption('אין ספראד תקין מ-Alpaca עבור המניה. אין השפעה על הציון.')
+        st.caption('נגיעה אחת היא שיא מקומי, לא התנגדות שנבחנה מספר פעמים. מחיר ה-VWAP והספראד אינם חלק מהציון. ציטוט Alpaca ישן מסומן לפי גיל הנתון (מעל דקה ב-IEX/SIP או מעל 20 דקות ב-SIP מעוכב).')
         st.caption('בצילום מהבנק רצוי לכלול שעה, סימול, גרף, מחיר עדכני, נפח, ביקוש והיצע. אין צורך לחשוף יתרות או פרטי חשבון.')
         with st.expander(f'כל {len(df)} המועמדות עם נתון בתוקף'):
-            st.dataframe(df.drop(columns=['זמן נתון ISO']),hide_index=True,use_container_width=True)
-        st.download_button('ייצוא מועמדות CSV',df.drop(columns=['זמן נתון ISO']).to_csv(index=False).encode('utf-8-sig'),'prebreakout.csv',key='pre_export')
+            st.dataframe(df.drop(columns=['זמן נתון ISO','זמן ספראד ISO']),hide_index=True,use_container_width=True)
+        st.download_button('ייצוא מועמדות CSV',df.drop(columns=['זמן נתון ISO','זמן ספראד ISO']).to_csv(index=False).encode('utf-8-sig'),'prebreakout.csv',key='pre_export')
     if errors:
         with st.expander('נתונים חסרים ושגיאות'):
             st.dataframe(pd.DataFrame(errors,columns=['Symbol','סיבה']),hide_index=True,use_container_width=True)
@@ -607,9 +699,11 @@ def prebreakout_panel(now,veto,updating):
 with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     lo=st.number_input('מחיר מינימלי',value=3.0,min_value=.01)
     hi=st.number_input('מחיר מרבי',value=20.0,min_value=.01)
-    cap=st.number_input('שווי שוק מינימלי במיליוני דולר',value=500)
-    target=st.number_input('יעד בדולרים למניה',value=.20,min_value=.01)
     mode=st.radio('מצב סריקה',[PRE_MODE,'חכמה לפי השעה','כל האסטרטגיות','בחירה ידנית'])
+    cap=st.number_input('שווי שוק מינימלי במיליוני דולר (0 = ללא מגבלה)',min_value=0,value=0 if mode==PRE_MODE else 500,key='cap_pre' if mode==PRE_MODE else 'cap_legacy')
+    target=st.number_input('יעד בדולרים למניה',value=.20,min_value=.01)
+    pre_vwap=st.radio('מיקום ביחס ל-VWAP',['שניהם','מתחת VWAP','מעל VWAP'],disabled=mode!=PRE_MODE)
+    alpaca_feed=st.selectbox('Alpaca: מקור הספראד',list(FEED_LABELS),format_func=lambda k:FEED_LABELS[k],disabled=mode!=PRE_MODE)
     pre_gap=st.number_input('לפני פריצה: מרחק מרבי מהתנגדות בסנטים',min_value=1,max_value=50,value=10,disabled=mode!=PRE_MODE)
     pre_min=st.slider('לפני פריצה: מינימום תנאים טכניים מתוך 6',min_value=3,max_value=6,value=4,disabled=mode!=PRE_MODE)
     manual=st.multiselect('אסטרטגיות לבחירה ידנית',NAMES,default=NAMES,disabled=mode!='בחירה ידנית')
@@ -618,7 +712,7 @@ with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     force_fin=st.checkbox('רענון דוחות מלא (גם אם טרם עבר שבוע)',value=False)
     saved=st.file_uploader('גיבוי רשימת סינון קודמת (CSV)',type=['csv'])
     auto=st.checkbox('רענון אוטומטי כל 5 דקות (כאשר האפליקציה פתוחה)',value=False)
-st.caption('גרסה 11 | איתור לפני פריצה | סינון פיננסי מחייב | סריקה 5 דקות ובדיקה ממוקדת בדקה | ציון = שיעור תנאים שהתקיימו, לא הסתברות לרווח. שינוי מחושב מהפתיחה, נפח יחסי מול נרות קודמים.')
+st.caption('גרסה 12 | איתור מוקדם לפני פריצה + ספראד Alpaca | סינון פיננסי מחייב | סריקה 5 דקות ובדיקה ממוקדת בדקה | ציון = שיעור תנאים שהתקיימו, לא הסתברות לרווח. שינוי מחושב מהפתיחה, נפח יחסי מול נרות קודמים.')
 st.caption('סינון מקדים: מעבר אוטומטי בין TradingView, Yahoo Finance ו-Nasdaq לפי זמינות. רק מועמדות מתאימות נבדקות בנרות. התוצאות מופיעות תוך כדי סריקה.')
 @st.fragment(run_every=300 if auto else None)
 def panel():
@@ -655,6 +749,11 @@ def panel():
     elif not finance['financial']:
         st.info('הפעלה ראשונה: לחץ על עדכון נתונים פיננסיים לפני סריקה.')
     if st.button('בדיקת מקורות נתונים',use_container_width=True):
+        if mode==PRE_MODE:
+            q,err=alpaca_quotes(['AAL'],alpaca_feed)
+            if err:st.warning(err)
+            elif q.get('AAL',{}).get(QUOTE_COL) is not None:st.success('Alpaca: התקבל ציטוט AAL | ספראד '+str(q['AAL'][QUOTE_COL])+' סנט | '+q['AAL']['זמן ספראד בישראל'])
+            else:st.warning('Alpaca: אין ציטוט תקין ל-AAL')
         try:
             test,src,issues=universe(lo,hi,cap*1e6);st.success(f'{src}: התקבלו {len(test)} מניות')
             for issue in issues:st.warning(issue)
@@ -742,4 +841,5 @@ def panel():
     st.caption('ירוק: כל התנאים | כתום: לפחות 75% | אפור: התאמה חלקית. מניות ללא תנאים מתאימים אינן מוצגות. אסטרטגיות ללא מספיק נתונים אינן מדורגות.')
     st.caption('היעד הקבוע אינו תחזית. רמת הביטול היא רמה טכנית משוערת, לא הוראת סטופ. נר אחרון עשוי להיות חלקי. אין אימות זמינות בבנק הפועלים.')
 panel()
+
 
