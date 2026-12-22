@@ -3,11 +3,11 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor,as_completed
-from market_data import NY,IL,creds,alpaca_news,yahoo_news
+from market_data import NY,IL,creds,alpaca_news,yahoo_news,evaluate_news,NEWS_WEIGHTS
 from breakout_engine import pattern_at
 
 def render_news(get_candidates,frame,financial_gate,load_financial,add_quotes,FEED_LABELS):
-    st.header('חדשות + התנגדות')
+    st.header('חדשות + התנגדות — גרסה 16')
     st.caption('מאתר ידיעות מהותיות אפשריות ומניות שעדיין מתחת להתנגדות מקומית. כל הציונים הם מידע בלבד, לא הסתברות לפריצה ולא הוראות קנייה.')
     a,b=st.columns(2)
     lo,hi=a.slider('טווח מחיר בדולר',1,40,(3,20),key='news_price')
@@ -18,7 +18,13 @@ def render_news(get_candidates,frame,financial_gate,load_financial,add_quotes,FE
     fallback_limit=st.slider('מקסימום מניות לסריקת Yahoo כשאין פיד חדשות Alpaca',10,500,100,step=10,key='news_limit')
     exclude=st.checkbox('הסר פסילות פיננסיות ידועות בלבד',True,key='news_exclude')
     feed=st.selectbox('מקור ספראד Alpaca',list(FEED_LABELS),format_func=lambda x:FEED_LABELS[x],key='news_feed')
-    st.caption('כותרת מסווגת לפי מילות מפתח בלבד. יש לפתוח את הידיעה ולוודא משמעות, מקור ותאריך. אין דרישת ציון, VWAP, נפח או שווי חברה.')
+    st.caption('ציון חדשות נפרד: '+', '.join(f'{k} {v}' for k,v in NEWS_WEIGHTS.items())+'. הציון מבוסס על ראיות בטקסט, לא הערכת שווי כלכלית מאומתת ולא הסתברות לפריצה. רכיב חסר מוצג בנפרד ולא מקבל נקודות משוערות.')
+    st.caption('אין סף ציון טכני או ציון חדשות, VWAP, נפח או שווי חברה. פתח את הידיעה כדי לאמת אותה; חדשות סיכון נוספות מוצגות גם ליד ידיעה חיובית.')
+    sort_by=st.radio('סדר תוצאות',['ציון חדשות','ציון טכני','קרבה להתנגדות'],horizontal=True,key='news_sort_v16')
+    def rank_results(results):
+        df=pd.DataFrame(results)
+        sort_cols={'ציון חדשות':['ציון חדשות','כיסוי ניקוד חדשות','מרחק בסנט'],'ציון טכני':['ציון טכני','מרחק בסנט','ציון חדשות'],'קרבה להתנגדות':['מרחק בסנט','ציון חדשות','ציון טכני']}[sort_by]
+        return df.sort_values(sort_cols,ascending=[x=='מרחק בסנט' for x in sort_cols],na_position='last',kind='stable')
     if st.button('התחל סריקת חדשות',type='primary',key='news_run'):
         now=datetime.now(NY);start=pd.Timestamp(now)-pd.Timedelta(hours=hours)
         manual=list(dict.fromkeys(symbols.upper().replace(',',' ').split()))
@@ -56,20 +62,20 @@ def render_news(get_candidates,frame,financial_gate,load_financial,add_quotes,FE
                 row,err=pattern_at(d,datetime.now(NY),lo,hi,gap/100,benchmark)
                 if row is None:return [],err
                 ns=by.get(s,[]) if mode=='Alpaca' else yahoo_news(s,start,now)
-                risks=[n['title'] for n in ns if n['label'] in ('סיכון אפשרי','מעורבת / סיכון')]
-                if positive:ns=[n for n in ns if n['label']=='חיובית אפשרית']
-                if not ns:return [],None
-                n=max(ns,key=lambda a:a['available'])
-                row.update({'Symbol':s,'סיווג ידיעה':n['label'],'כותרת':n['title'],'קישור לחדשות':n['url'],
-                   'זמן ידיעה בישראל':n['available'].tz_convert(IL).strftime('%d/%m %H:%M'),'מקור ידיעה':n['source'],
-                   'גיל ידיעה שעות':round((pd.Timestamp(now)-n['available']).total_seconds()/3600,2),
-                   'מספר ידיעות תואמות':len(ns),'כותרות סיכון נוספות':' | '.join(risks),'מצב פיננסי':state,'פירוט פיננסי':reason})
+                n,news_points,risks=evaluate_news(ns,now,d,pd.Timestamp(row['זמן נתון ISO']),5,positive,hours)
+                if n is None:return [],None
+                row.update(news_points)
+                row.update({'Symbol':s,'ציון טכני':row['ציון מורחב'],'סיווג ידיעה':n['label'],'כותרת':n['title'],'קישור לחדשות':n['url'],
+                   'זמן ידיעה בישראל':n['created'].tz_convert(IL).strftime('%d/%m %H:%M'),'מקור ידיעה':n['source'],
+                   'זמן גרסה זמינה בישראל':n['available'].tz_convert(IL).strftime('%d/%m %H:%M'),
+                   'גיל ידיעה שעות':round((pd.Timestamp(now)-n['created']).total_seconds()/3600,2),
+                   'מספר ידיעות שנבדקו':len(ns),'כותרות סיכון נוספות':' | '.join(risks),'מצב פיננסי':state,'פירוט פיננסי':reason})
                 return [row],None
             except Exception as ex:return [],str(ex)[:180]
-        cols=['Symbol','מחיר אחרון $','התנגדות $','מרחק בסנט','סיווג ידיעה','כותרת','כותרות סיכון נוספות','זמן ידיעה בישראל','ציון','ציון מורחב','גיל בדקות','ספראד Alpaca בסנט','זמן ספראד בישראל','קישור לחדשות']
+        cols=['Symbol','ציון חדשות','כיסוי ניקוד חדשות','ציון טכני','מחיר אחרון $','התנגדות $','מרחק בסנט','סיווג ידיעה','כותרת','מפרסם','כותרות סיכון נוספות','זמן ידיעה בישראל','גיל בדקות','ספראד Alpaca בסנט','זמן ספראד בישראל','קישור לחדשות']
         def display():
             if results:
-                df=pd.DataFrame(results).sort_values(['מרחק בסנט','גיל ידיעה שעות','ציון מורחב'],ascending=[True,True,False])
+                df=rank_results(results)
                 table.dataframe(df[[c for c in cols if c in df]],hide_index=True,use_container_width=True,column_config={'קישור לחדשות':st.column_config.LinkColumn('פתח ידיעה')})
         with ThreadPoolExecutor(max_workers=5) as pool:
             jobs={pool.submit(work,s):s for s in universe}
@@ -81,16 +87,58 @@ def render_news(get_candidates,frame,financial_gate,load_financial,add_quotes,FE
         if results:
             quote_error=add_quotes(results,feed)
             if quote_error:st.caption(str(quote_error))
-        st.session_state['news_saved']=(results,errors,mode,now.isoformat());table.empty()
-    if 'news_saved' in st.session_state:
-        results,errors,mode,when=st.session_state['news_saved']
+        st.session_state['news_saved_v16']=(results,errors,mode,now.isoformat());table.empty()
+    if 'news_saved_v16' in st.session_state:
+        results,errors,mode,when=st.session_state['news_saved_v16']
         st.caption(f'תוצאות סריקה שמורות • {pd.Timestamp(when).tz_convert(IL):%d/%m %H:%M} • חדשות {mode}')
         if results:
-            df=pd.DataFrame(results).sort_values(['מרחק בסנט','גיל ידיעה שעות','ציון מורחב'],ascending=[True,True,False])
-            order=['Symbol','מחיר אחרון $','התנגדות $','מרחק בסנט','סיווג ידיעה','כותרת','כותרות סיכון נוספות','זמן ידיעה בישראל','ציון','ציון מורחב','גיל בדקות','ספראד Alpaca בסנט','זמן ספראד בישראל','קישור לחדשות']
+            df=rank_results(results)
+            order=['Symbol','ציון חדשות','כיסוי ניקוד חדשות','ציון טכני','מחיר אחרון $','התנגדות $','מרחק בסנט','סיווג ידיעה','כותרת','מפרסם','כותרות סיכון נוספות','זמן ידיעה בישראל','גיל בדקות','ספראד Alpaca בסנט','זמן ספראד בישראל','קישור לחדשות']
             st.dataframe(df[[c for c in order if c in df]],hide_index=True,use_container_width=True,column_config={'קישור לחדשות':st.column_config.LinkColumn('פתח ידיעה')})
+            selected=st.selectbox('פירוט ניקוד החדשות',df.Symbol.tolist(),key='news_pick_v16')
+            r=df.loc[df.Symbol==selected].iloc[0]
+            c1,c2=st.columns(2)
+            c1.metric('ציון חדשות',f'{int(r["ציון חדשות"])}/100' if pd.notna(r['ציון חדשות']) else 'אין מספיק ראיות')
+            c2.metric('ציון טכני',f'{int(r["ציון טכני"])}/100' if pd.notna(r['ציון טכני']) else '—')
+            st.caption(f'כיסוי ראיות חדשות: {r["כיסוי ניקוד חדשות"]}/100. טווח חשבונאי אפשרי של הניקוד עם רכיבים חסרים: {r["טווח ניקוד אפשרי"]}. אינו טווח הסתברות.')
+            st.write(r['כותרת'])
+            for part in r['פירוט ניקוד חדשות'].split(' | '):st.write(part)
+            if r['כותרות סיכון נוספות']:st.warning('ידיעות סיכון נוספות: '+r['כותרות סיכון נוספות'])
+            if r['קישור לחדשות']:st.link_button('פתח את הידיעה המקורית',r['קישור לחדשות'])
             with st.expander('כל הנתונים הטכניים והפיננסיים'):st.dataframe(df,hide_index=True,use_container_width=True)
             st.download_button('הורד תוצאות CSV',df.to_csv(index=False).encode('utf-8-sig'),'news_scan.csv')
         else:st.info('לא נמצאו מועמדות בסריקה האחרונה.')
         if errors:
             with st.expander(f'נתונים חסרים / שגיאות ({len(errors)})'):st.dataframe(pd.DataFrame(errors,columns=['Symbol','סיבה']),hide_index=True)
+
+def render_symbol_news(symbol,d,price_asof,interval_minutes):
+    """Optional read-only news drill-down from the live technical scanner."""
+    with st.expander('בדיקת ציון חדשות למניה שנבחרה'):
+        st.caption('בדיקה נקודתית של 24 השעות האחרונות. הציון אינו משנה את דירוג הסריקה הטכנית.')
+        k=(symbol,str(price_asof),interval_minutes)
+        if st.button('חשב ציון חדשות',key='live_news_score_v16'):
+            now=datetime.now(NY);start=pd.Timestamp(now)-pd.Timedelta(hours=24)
+            try:
+                ns=None;detail=None
+                if creds():
+                    try:
+                        ns,trunc=alpaca_news(start,now,[symbol])
+                        if trunc:detail='כיסוי חדשות Alpaca חלקי'
+                    except Exception as ex:detail='Alpaca לא זמין; Yahoo כחלופה: '+str(ex)[:100]
+                if ns is None:ns=yahoo_news(symbol,start,now)
+                a,score,risks=evaluate_news(ns,now,d,pd.Timestamp(price_asof),interval_minutes,True,24)
+                st.session_state['live_news_result_v16']=(k,a,score,risks,detail,now.isoformat())
+            except Exception as ex:st.warning('לא ניתן לקבל חדשות: '+str(ex)[:150])
+        result=st.session_state.get('live_news_result_v16')
+        if not result or result[0]!=k:return
+        _,a,score,risks,detail,when=result
+        if detail:st.caption(detail)
+        st.caption(f'נתוני חדשות נכון ל-{pd.Timestamp(when).tz_convert(IL):%d/%m %H:%M}; תגובת המחיר נמדדת רק עד זמן נתוני הסריקה.')
+        if a is None:st.info('לא נמצאה ידיעה חיובית אפשרית בכיסוי שנבדק.')
+        else:
+            st.metric('ציון חדשות',f'{score["ציון חדשות"]}/100' if score['ציון חדשות'] is not None else 'אין מספיק ראיות')
+            st.caption(f'כיסוי ראיות {score["כיסוי ניקוד חדשות"]}/100 • מפרסם: {score["מפרסם"]}')
+            st.write(a['title'])
+            for part in score['פירוט ניקוד חדשות'].split(' | '):st.write(part)
+            if a['url']:st.link_button('פתח ידיעה מקורית',a['url'])
+        if risks:st.warning('ידיעות סיכון נוספות: '+' | '.join(risks))
