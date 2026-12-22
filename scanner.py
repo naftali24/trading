@@ -418,138 +418,7 @@ PRE_MAX_AGE=30
 NY=ZoneInfo('America/New_York')
 IL=ZoneInfo('Asia/Jerusalem')
 
-def resistance_cluster(d,max_gap):
-    """Find separated, rejected highs; a single local peak is an eligible watch reference."""
-    high=d.High.to_numpy(dtype=float)
-    low=d.Low.to_numpy(dtype=float)
-    close=d.Close.to_numpy(dtype=float)
-    p=close[-1]
-    # Ignore old intraday peaks beyond the most recent two hours.
-    start=max(0,len(d)-24)
-    tol=min(.03,max(.01,p*.0015))
-    peaks=[]
-    for i in range(start,len(d)-1):
-        end=min(i+3,len(d))
-        if (i==0 or high[i]>=high[i-1]) and high[i]>=high[i+1] and high[i]-min(low[i+1:end])>=tol:
-            peaks.append(i)
-    choices=[]
-    for i in peaks:
-        level=high[i]
-        # Count distinct touches; one is enough. Adjacent plateau bars are not independent.
-        ids=[j for j in peaks if abs(high[j]-level)<=tol]
-        touches=[]
-        for j in ids:
-            if not touches or j-touches[-1]>=3:
-                touches.append(j)
-        if not touches:continue
-        level=max(high[j] for j in ids)
-        gap=level-p
-        if gap<=1e-8 or gap>max_gap+1e-8:continue
-        # A meaningful move above the cluster after the first touch invalidates it.
-        if max(close[touches[0]+1:])>level+tol or high[-1]>level+tol:continue
-        choices.append((gap,-len(touches),level,len(touches),touches[-1]))
-    return min(choices) if choices else None
-
-# Price-pattern ranking, not a probability or a trade instruction.
-PRE_WEIGHTS={'שפלים עולים':35,'קרבה להתנגדות':30,'התכווצות תנודות':20,'עוצמת התאוששות':15}
-
-def clamp01(x):
-    return max(0.0,min(1.0,float(x)))
-
-def score_breakout_pattern(d,level,max_gap,last_touch):
-    """Four independent, graded price criteria. No individual criterion vetoes a candidate."""
-    p=float(d.Close.iloc[-1])
-    n=3 if len(d)>=6 else 2
-    recent=d.iloc[-n:];previous=d.iloc[-2*n:-n]
-    prev_low=float(previous.Low.min());recent_low=float(recent.Low.min())
-    prev_range=float(previous.High.max()-previous.Low.min())
-    recent_range=float(recent.High.max()-recent.Low.min())
-    # Rising floors, normalized by the recent price range (minimum 2 cents).
-    lift=recent_low-prev_low
-    lows_score=clamp01(lift/max(.02,prev_range*.25))
-    # Score approaches full points as the price approaches resistance from below.
-    gap=max(0.0,level-p)
-    close_score=clamp01(1-gap/max_gap)
-    # A 50% reduction in the comparable ranges earns full compression points.
-    compression=(prev_range-recent_range)/prev_range if prev_range>0 else 0.0
-    squeeze_score=clamp01(compression/.5)
-    # After the most recent touch, how much of the pullback has been recovered,
-    # and how long did the recovery take? A trough in the current bar is unconfirmed.
-    after=d.iloc[last_touch+1:]
-    recovered=0.0;minutes=None;recovery_score=0.0
-    if len(after)>0:
-        low_index=after.Low.idxmin();trough=float(after.loc[low_index,'Low'])
-        depth=level-trough
-        minutes=float((d.index[-1]-low_index).total_seconds()/60)
-        if depth>1e-8:
-            recovered=clamp01((p-trough)/depth)
-            if minutes>=5:
-                # Full recovery over 10 minutes is the normalization reference.
-                recovery_score=clamp01(recovered*min(1.0,10/minutes))
-    factors={'שפלים עולים':lows_score,'קרבה להתנגדות':close_score,
-             'התכווצות תנודות':squeeze_score,'עוצמת התאוששות':recovery_score}
-    points={k:int(round(v*PRE_WEIGHTS[k])) for k,v in factors.items()}
-    details={'שפלים עולים':f'שינוי בשפל {lift*100:+.1f} סנט',
-             'קרבה להתנגדות':f'מרחק {gap*100:.1f} סנט',
-             'התכווצות תנודות':f'טווח {recent_range*100:.1f} לעומת {prev_range*100:.1f} סנט',
-             'עוצמת התאוששות':f'{recovered*100:.0f}% מהנסיגה ב-{minutes:.0f} דקות' if minutes is not None and minutes>=5 else 'התאוששות לאחר שפל טרם אושרה בנר נוסף'}
-    return points,details,n
-
-def evaluate_prebreakout(raw,now,lo,hi,marketcap,capmin,target,max_gap,min_score=0,vwap_mode="שניהם"):
-    if raw.empty:return [],'אין נתוני נרות'
-    raw=raw.sort_index()
-    raw=raw[~raw.index.duplicated(keep='last')]
-    if raw.index.tz is None:return [],'חסר אזור זמן בנרות'
-    raw=raw.tz_convert(NY).between_time('09:30','15:55')
-    raw=raw[(raw.index < pd.Timestamp(now).floor('5min')) & (raw.index.date<=now.date())]
-    raw=raw.dropna(subset=['Open','High','Low','Close']).copy()
-    # Missing or zero volume cannot disqualify an otherwise valid price pattern.
-    if 'Volume' not in raw:raw['Volume']=np.nan
-    raw['Volume']=pd.to_numeric(raw['Volume'],errors='coerce').where(lambda v:(v>=0)&np.isfinite(v))
-    d=raw[raw.index.date==now.date()]
-    if d.empty:return [],'אין נרות סגורים מהיום'
-    last_end=d.index[-1]+pd.Timedelta(minutes=5)
-    age=(pd.Timestamp(now)-last_end).total_seconds()/60
-    if not 0<=age<=PRE_MAX_AGE:return [],'נתוני הנרות ישנים מדי (מעל 30 דקות)'
-    if len(d)<4:return [],'טרם הצטברו 4 נרות סגורים מהיום'
-    p=float(d.Close.iloc[-1])
-    if not lo<=p<=hi or not math.isfinite(marketcap) or marketcap<capmin:return [],None
-    match=resistance_cluster(d,max_gap)
-    if match is None:return [],None
-    gap,_,level,touches,last_touch=match
-    points,details,n=score_breakout_pattern(d,level,max_gap,last_touch)
-    score=sum(points.values())
-    # Optional aggregate score threshold, disabled by default; no component is a veto.
-    if score<min_score:return [],None
-    # Context only: calculate volume and technical indicators when available.
-    den=float(d.Volume.sum())
-    vw=float((d.Volume*(d.High+d.Low+d.Close)/3).sum()/den) if d.Volume.notna().all() and den>0 else None
-    if vwap_mode!='שניהם':
-        if vw is None:return [],'חסר VWAP לבחירה הידנית'
-        if (vwap_mode=='מעל VWAP' and p<=vw) or (vwap_mode=='מתחת VWAP' and p>=vw):return [],None
-    ema=finite(raw.Close.ewm(span=20,adjust=False,min_periods=20).mean().iloc[-1])
-    delta=raw.Close.diff()
-    gain=finite(delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1])
-    loss=finite((-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean().iloc[-1])
-    rsi=None if gain is None or loss is None else (50.0 if gain==0 and loss==0 else (100.0 if loss==0 else 100-100/(1+gain/loss)))
-    recent=d.Volume.iloc[-n:];prior=d.Volume.iloc[-2*n:-n]
-    vr=float(recent.mean()/prior.mean()) if recent.notna().all() and prior.notna().all() and prior.mean()>0 else None
-    def volume_window(bars):
-        if len(d)<bars:return None
-        window=d.Volume.tail(bars)
-        if not window.notna().all() or window.index[-1]-window.index[0]!=pd.Timedelta(minutes=(bars-1)*5):return None
-        return float(window.sum())
-    row={'Symbol':'','ציון':score,'שפלים /35':points['שפלים עולים'],'קרבה /30':points['קרבה להתנגדות'],
-         'התכווצות /20':points['התכווצות תנודות'],'התאוששות /15':points['עוצמת התאוששות'],
-         'מחיר אחרון $':round(p,2),'התנגדות $':round(level,2),'מרחק בסנט':round(gap*100,1),
-         'נגיעות':touches,'VWAP $':round(vw,2) if vw is not None else None,'מרחק מ-VWAP בסנט':round((p-vw)*100,1) if vw is not None else None,'EMA20 $':round(ema,2) if ema is not None else None,
-         'RSI':round(rsi,1) if rsi is not None else None,'נפח יחסי':round(vr,2) if vr is not None else None,
-         'חלון נפח דקות':n*5,'נפח 15 דקות':volume_window(3),'נפח 30 דקות':volume_window(6),'שינוי מהפתיחה %':round(ret(d)*100,2),
-         'יעד חשבונאי $':round(p+target,2),'שווי מיליון $':round(marketcap/1e6) if marketcap>0 else None,
-         'זמן נתון בישראל':last_end.tz_convert(IL).strftime('%d/%m %H:%M'),
-         'זמן נתון ISO':last_end.isoformat(),'גיל בדקות':round(age,1),
-         'תנאים מפורטים':' | '.join(f'{k}: {points[k]}/{PRE_WEIGHTS[k]} — {details[k]}' for k in points)}
-    return [row],None
+from breakout_engine import resistance_cluster, PRE_WEIGHTS, score_breakout_pattern, evaluate_prebreakout, pattern_at
 
 def scan_prebreakout(t,lo,hi,capmin,target,marketcap,max_gap,min_score,vwap_mode="שניהם"):
     try:
@@ -736,6 +605,16 @@ def prebreakout_panel(now,veto,updating):
             st.dataframe(pd.DataFrame(errors,columns=['Symbol','סיבה']),hide_index=True,use_container_width=True)
     st.caption('ציון מחיר משוקלל מ-0 עד 100: ככל שהציון גבוה, ההתאמה לתבנית גבוהה יותר. זו אינה הסתברות לפריצה או רווח. אין דרישה שכל מדד יתקיים; ציון מינימלי אופציונלי בלבד. היעד הוא חישוב מחיר נתון + יעד שהוגדר, לא תחזית.')
 
+app_mode=st.radio('בחר מחולל',['סריקה חיה (טכנית)','חדשות + התנגדות','מעבדה היסטורית'],horizontal=True,key='app_mode_v14')
+if app_mode=='חדשות + התנגדות':
+    from news_lab import render_news
+    render_news(get_candidates,frame,financial_gate,load_financial,add_quotes,FEED_LABELS)
+    st.stop()
+elif app_mode=='מעבדה היסטורית':
+    from history_lab import render_history
+    render_history(get_candidates)
+    st.stop()
+
 with st.expander('⚙️ הגדרות הסריקה',expanded=False):
     lo=st.number_input('מחיר מינימלי',value=3.0,min_value=.01)
     hi=st.number_input('מחיר מרבי',value=20.0,min_value=.01)
@@ -881,6 +760,7 @@ def panel():
     st.caption('ירוק: כל התנאים | כתום: לפחות 75% | אפור: התאמה חלקית. מניות ללא תנאים מתאימים אינן מוצגות. אסטרטגיות ללא מספיק נתונים אינן מדורגות.')
     st.caption('היעד הקבוע אינו תחזית. רמת הביטול היא רמה טכנית משוערת, לא הוראת סטופ. נר אחרון עשוי להיות חלקי. אין אימות זמינות בבנק הפועלים.')
 panel()
+
 
 
 
